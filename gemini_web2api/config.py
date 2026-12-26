@@ -4,11 +4,11 @@ import os
 
 DEFAULT_CONFIG = {
     "port": 8081,
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "retry_attempts": 3,
     "retry_delay_sec": 2,
     "request_timeout_sec": 180,
-    "gemini_bl": "boq_assistant-bard-web-server_20260716.08_p0",
+    "gemini_bl": "boq_gemini-web-uiserver_20261218.13_p0",
     "auth_user": None,
     "xsrf_token": None,
     "default_model": "gemini-3.6-flash",
@@ -17,9 +17,19 @@ DEFAULT_CONFIG = {
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
+    "cors_origins": [],
+    "max_body_bytes": 10 * 1024 * 1024,
+    "max_image_bytes": 5 * 1024 * 1024,
+    "throttle_cooldown_sec": 420,
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_loopback_host(host: str) -> bool:
+    return (host or "").strip().lower() in LOOPBACK_HOSTS
 
 
 def load_config(path: str = None):

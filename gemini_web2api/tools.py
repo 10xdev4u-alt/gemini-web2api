@@ -106,12 +106,25 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
 
     Returns (prompt, images) where images is a list of (bytes, mime_type) tuples.
     """
-    parts = []
+    system_parts = []
+    convo_parts = []
     images = []
+    tool_names_by_id = {}
 
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if tc.get("id") and fn.get("name"):
+                tool_names_by_id[tc["id"]] = fn["name"]
+
+    tool_block = ""
     if tools and tool_choice != "none":
         tool_defs = []
         for tool in tools:
+            if not isinstance(tool, dict):
+                continue
             fn = tool.get("function", tool) if tool.get("type") == "function" else tool
             tool_defs.append({
                 "name": fn.get("name", tool.get("name", "")),
@@ -120,7 +133,7 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
             })
         if tool_defs:
             constraint = _build_tool_choice_instruction(tool_choice, tool_defs)
-            parts.append(
+            tool_block = (
                 "# Tool Use\n\n"
                 "You can call the following tools. Call format:\n"
                 '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n'
@@ -130,23 +143,31 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
             )
 
     for msg in messages:
+        if not isinstance(msg, dict):
+            continue
         role = msg.get("role", "user")
         content = msg.get("content", "")
 
         if isinstance(content, list):
             text_parts = []
             for c in content:
-                if c.get("type") in ("text", "input_text"):
-                    text_parts.append(c.get("text", ""))
-                else:
-                    image = _image_from_part(c)
-                    if image:
-                        images.append(image)
-                        text_parts.append("[Image attached]")
+                if isinstance(c, str):
+                    text_parts.append(c)
+                elif isinstance(c, dict):
+                    if c.get("type") in ("text", "input_text"):
+                        text_parts.append(c.get("text", ""))
+                    else:
+                        image = _image_from_part(c)
+                        if image:
+                            images.append(image)
+                            text_parts.append("[Image attached]")
             content = " ".join(text_parts)
+        elif content is None:
+            content = ""
 
-        if role == "system":
-            parts.append(f"[System instruction]: {content}")
+        if role in ("system", "developer"):
+            if content:
+                system_parts.append(f"[System instruction]: {content}")
         elif role == "assistant":
             if msg.get("tool_calls"):
                 tc_strs = []
@@ -156,42 +177,64 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
                         f'```tool_call\n{{"name": "{fn.get("name")}", '
                         f'"arguments": {fn.get("arguments", "{}")}}}\n```'
                     )
-                parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
+                convo_parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
-                parts.append(f"[Assistant]: {content}")
+                convo_parts.append(f"[Assistant]: {content}")
         elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            name = msg.get("name") or tool_names_by_id.get(msg.get("tool_call_id", ""), "")
+            convo_parts.append(f"[Tool result for {name}]: {content}")
         else:
-            parts.append(content if content else "")
+            convo_parts.append(content if content else "")
 
-    prompt = "\n\n".join(p for p in parts if p)
+    ordered = system_parts + ([tool_block] if tool_block else []) + convo_parts
+    prompt = "\n\n".join(p for p in ordered if p)
     return prompt, images
 
 
+def _tool_arguments(raw) -> str:
+    if isinstance(raw, str):
+        return raw
+    if raw is None:
+        return "{}"
+    return json.dumps(raw, ensure_ascii=False)
+
+
 def parse_tool_calls(text: str) -> tuple:
-    """Extract tool_call blocks. Returns (clean_text, tool_calls_list)."""
+    """Extract tool_call blocks. Returns (clean_text, tool_calls_list).
+
+    Malformed blocks are left in the text rather than silently deleted.
+    """
     tool_calls = []
-    pattern = r'```tool_call\s*\n(.*?)\n```'
+    spans = []
+    pattern = re.compile(r'```(tool_call|json)\s*\n?(.*?)```', re.DOTALL)
+    for match in pattern.finditer(text):
+        fence, payload = match.group(1), match.group(2).strip()
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not data.get("name"):
+            continue
+        if fence == "json" and "arguments" not in data and "args" not in data:
+            continue
+        tool_calls.append({
+            "id": f"call_{uuid.uuid4().hex[:8]}",
+            "type": "function",
+            "function": {
+                "name": data["name"],
+                "arguments": _tool_arguments(data.get("arguments", data.get("args"))),
+            },
+        })
+        spans.append((match.start(), match.end()))
+    if not spans:
+        return text.strip(), tool_calls
     clean_parts = []
     last_end = 0
-    for m in re.finditer(pattern, text, re.DOTALL):
-        clean_parts.append(text[last_end:m.start()])
-        last_end = m.end()
-        try:
-            data = json.loads(m.group(1).strip())
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": data["name"],
-                    "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
-                },
-            })
-        except (json.JSONDecodeError, KeyError):
-            pass
+    for start, end in spans:
+        clean_parts.append(text[last_end:start])
+        last_end = end
     clean_parts.append(text[last_end:])
-    clean = "".join(clean_parts).strip()
-    return clean, tool_calls
+    return "".join(clean_parts).strip(), tool_calls
 
 
 # ─── Google Native API helpers ─────────────────────────────────────────────────
@@ -307,38 +350,55 @@ def google_contents_to_prompt(req: dict) -> tuple:
 def parse_google_function_calls(text: str) -> tuple:
     """Extract function_call blocks from model output.
 
-    Handles 3 formats:
-    1. ```function_call\\n{...}\\n``` (standard)
-    2. function_call\\n{...} (without backticks)
-    3. Raw JSON with "name" + "args" keys
-
-    Returns (clean_text, [{"name": ..., "args": ...}])
+    Handles fenced blocks (``function_call``/``tool_call``/``json``), a bare
+    ``function_call`` line, and a raw JSON object with a ``name`` key.
     """
     function_calls = []
-    pattern1 = r'```function_call\s*\n(.*?)\n```'
-    pattern2 = r'(?:^|\n)function_call\s*\n(\{[^`]*?\})'
-    clean = text
-    for pattern in [pattern1, pattern2]:
-        for match in re.findall(pattern, clean, re.DOTALL):
-            try:
-                data = json.loads(match.strip())
-                if "name" in data:
-                    function_calls.append({
-                        "name": data["name"],
-                        "args": data.get("args", data.get("arguments", {})),
-                    })
-            except (json.JSONDecodeError, KeyError):
-                pass
-        clean = re.sub(pattern, '', clean, flags=re.DOTALL).strip()
-    if not function_calls and clean.strip().startswith("{"):
+    spans = []
+    fence_pattern = re.compile(r'```(?:function_call|tool_call|json)\s*\n?(.*?)```', re.DOTALL)
+    for match in fence_pattern.finditer(text):
         try:
-            data = json.loads(clean.strip())
-            if "name" in data and ("args" in data or "arguments" in data):
-                function_calls.append({
-                    "name": data["name"],
-                    "args": data.get("args", data.get("arguments", {})),
-                })
-                clean = ""
-        except (json.JSONDecodeError, KeyError):
-            pass
+            data = json.loads(match.group(1).strip())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not data.get("name"):
+            continue
+        if "args" not in data and "arguments" not in data:
+            continue
+        function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments"))})
+        spans.append((match.start(), match.end()))
+    bare_pattern = re.compile(r'(?:^|\n)function_call\s*\n(\{[^\n]*\})')
+    for match in bare_pattern.finditer(text):
+        if any(start <= match.start() < end for start, end in spans):
+            continue
+        try:
+            data = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not data.get("name"):
+            continue
+        function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments", {}))})
+        spans.append((match.start(), match.end()))
+    spans.sort()
+    merged = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    clean_parts = []
+    last_end = 0
+    for start, end in merged:
+        clean_parts.append(text[last_end:start])
+        last_end = end
+    clean_parts.append(text[last_end:])
+    clean = "".join(clean_parts).strip()
+    if not function_calls and clean.startswith("{"):
+        try:
+            data = json.loads(clean)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict) and data.get("name") and ("args" in data or "arguments" in data):
+            function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments", {}))})
+            clean = ""
     return clean, function_calls

@@ -1,27 +1,52 @@
 """HTTP server: OpenAI-compatible API endpoints."""
+import hmac
 import json
+import re
 import time
 import uuid
-import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import parse_qs, urlsplit
 
 from .config import CONFIG
-from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, log
-from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
+from .models import PUBLIC_MODELS, resolve_model
+from .gemini import generate, generate_stream, log, sanitize_log
+from .wire import Completion, ThrottledError, UpstreamError
+from .tools import (
+    google_contents_to_prompt,
+    messages_to_prompt,
+    parse_google_function_calls,
+    parse_tool_calls,
+)
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
 
+_GOOGLE_MODEL_RE = re.compile(r"^/v1beta/models/([^:]+):(generateContent|streamGenerateContent)$")
 
-def _usage(prompt: str, text: str) -> dict:
-    p = len(prompt) // 4
-    c = len(text or "") // 4
-    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _completed(result) -> Completion:
+    if isinstance(result, Completion):
+        return result
+    return Completion(text=str(result or ""), finish_reason="stop")
+
+
+def _zero_usage() -> dict:
+    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def _zero_responses_usage() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+
+def _error_body(message, err_type="invalid_request_error", code=None):
+    return {"error": {"message": message, "type": err_type, "code": code}}
 
 
 def _upload_images(images: list) -> list:
-    """Upload images and return list of file references. Returns None if no images."""
     if not images:
         return None
     file_refs = []
@@ -33,26 +58,64 @@ def _upload_images(images: list) -> list:
             data = fetch_image_bytes(data)
             mime = mime or "image/png"
         if not data:
-            raise RuntimeError("image fetch failed")
+            raise UpstreamError("image fetch failed", status=502, code="image_fetch_failed")
         mime = detect_image_mime(data, mime or "image/png")
         try:
             ref = upload_image(data, "image.png", mime or "image/png")
             file_refs.append(ref)
-        except Exception as e:
-            raise RuntimeError(f"image upload failed: {e}") from e
+        except Exception as exc:
+            log(f"Image upload failed: {exc}")
+            raise UpstreamError("image upload failed", status=502, code="image_upload_failed")
     return file_refs if file_refs else None
 
 
 class GeminiHandler(BaseHTTPRequestHandler):
+    timeout = 60
+    server_version = "gemini-web2api"
+    sys_version = __version__
+
     def log_message(self, fmt, *args):
         client_ip = self.client_address[0] if self.client_address else "-"
-        log(f"{client_ip} {fmt % args}")
+        try:
+            line = fmt % args
+        except TypeError:
+            line = fmt
+        log(f"{client_ip} {sanitize_log(line)}")
 
-    def send_json(self, data, status=200):
+    def _raw_path(self) -> str:
+        return urlsplit(self.path).path or "/"
+
+    def _query(self) -> dict:
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+    def _cors_origin(self):
+        origins = CONFIG.get("cors_origins") or []
+        if not origins:
+            return None
+        origin = self.headers.get("Origin")
+        if not origin:
+            return None
+        if "*" in origins:
+            return "*"
+        if origin in origins:
+            return origin
+        return None
+
+    def _send_cors_headers(self):
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            if origin != "*":
+                self.send_header("Vary", "Origin")
+
+    def send_json(self, data, status=200, extra_headers=None):
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -61,19 +124,21 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
 
-    def _parse_body(self, body: bytes) -> dict:
+    def _parse_body(self, body: bytes):
         try:
             return json.loads(body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
             return None
 
     def _read_request_body(self) -> bytes:
+        cap = int(CONFIG.get("max_body_bytes", 10 * 1024 * 1024))
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         if "chunked" in transfer_encoding.lower():
             chunks = []
+            total = 0
             while True:
                 size_line = self.rfile.readline()
                 if not size_line:
@@ -89,161 +154,206 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
+                total += size
+                if total > cap:
+                    raise _BodyTooLarge()
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)
             return b"".join(chunks)
 
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            raise ValueError("invalid Content-Length")
+        if length > cap:
+            raise _BodyTooLarge()
         return self.rfile.read(length) if length else b""
 
-    def _authorized(self):
+    def _authorized(self) -> bool:
         keys = CONFIG.get("api_keys") or []
         if not keys:
             return True
-        # Authorization: Bearer <key>
+        candidates = []
         auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and auth[7:] in keys:
-            return True
-        # header keys (OpenAI x-api-key / Google x-goog-api-key)
-        for h in ("x-api-key", "x-goog-api-key"):
-            if self.headers.get(h, "") in keys:
-                return True
-        # query param ?key= (Gemini CLI native style)
-        if "?" in self.path:
-            for pair in self.path.split("?", 1)[1].split("&"):
-                if pair.startswith("key=") and pair[4:] in keys:
+        if auth.startswith("Bearer "):
+            candidates.append(auth[7:])
+        for header in ("x-api-key", "x-goog-api-key"):
+            value = self.headers.get(header, "")
+            if value:
+                candidates.append(value)
+        for value in self._query().get("key", []):
+            candidates.append(value)
+        for candidate in candidates:
+            for key in keys:
+                if hmac.compare_digest(str(candidate).encode(), str(key).encode()):
                     return True
+        return False
+
+    def _require_auth(self) -> bool:
+        if self._authorized():
+            return True
+        self.send_json(
+            _error_body("invalid api key", "authentication_error", "invalid_api_key"),
+            401,
+            extra_headers={"WWW-Authenticate": "Bearer"},
+        )
         return False
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
+        self._send_cors_headers()
+        if self._cors_origin():
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, x-goog-api-key")
         self.end_headers()
 
     def do_GET(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
-                self.send_json({"error": {"message": "invalid api key"}}, 401)
+            path = self._raw_path()
+            if path == "/":
+                self.send_json({
+                    "status": "ok",
+                    "version": __version__,
+                    "models": list(PUBLIC_MODELS.keys()),
+                })
                 return
-            if self.path == "/v1/models":
+            if not self._require_auth():
+                return
+            if path == "/v1/models":
                 self.send_json({"object": "list", "data": [
-                    {"id": n, "object": "model", "created": 1700000000,
-                     "owned_by": "google", "description": c["desc"]}
-                    for n, c in MODELS.items()
+                    {"id": name, "object": "model", "created": 1700000000,
+                     "owned_by": "google", "description": cfg["desc"]}
+                    for name, cfg in PUBLIC_MODELS.items()
                 ]})
-            elif self.path.startswith("/v1beta/models"):
+            elif path == "/v1beta/models":
                 self.send_json({"models": [
-                    {"name": f"models/{n}", "displayName": n, "description": c["desc"],
+                    {"name": f"models/{name}", "displayName": name, "description": cfg["desc"],
                      "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                    for n, c in MODELS.items()
+                    for name, cfg in PUBLIC_MODELS.items()
                 ]})
-            elif self.path == "/":
-                self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
-                self.send_json({"error": "not found"}, 404)
+                self.send_json(_error_body("not found", "invalid_request_error", "not_found"), 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:
+            log(f"GET error: {type(exc).__name__}: {exc}")
+            try:
+                self.send_json(_error_body("internal server error", "server_error", "internal_error"), 500)
+            except Exception:
+                pass
 
     def do_POST(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
-                self.send_json({"error": {"message": "invalid api key"}}, 401)
+            if not self._require_auth():
                 return
             body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            path = self._raw_path()
+            if path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif path == "/v1/responses":
                 self._handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
-                self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
-                self._handle_google_generate(body, stream=False)
             else:
-                self.send_json({"error": "not found"}, 404)
+                match = _GOOGLE_MODEL_RE.match(path)
+                if match:
+                    self._handle_google_generate(body, stream=match.group(2) == "streamGenerateContent", model_name=match.group(1))
+                else:
+                    self.send_json(_error_body("not found", "invalid_request_error", "not_found"), 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as e:
-            log(f"POST error: {e}")
+        except _BodyTooLarge:
+            self.send_json(_error_body("request body too large", "invalid_request_error", "body_too_large"), 413)
+        except ValueError as exc:
+            self.send_json(_error_body(str(exc), "invalid_request_error", "invalid_request"), 400)
+        except Exception as exc:
+            log(f"POST error: {type(exc).__name__}: {exc}")
             try:
-                self.send_json({"error": {"message": str(e)}}, 500)
-            except:
+                self.send_json(_error_body("internal server error", "server_error", "internal_error"), 500)
+            except Exception:
                 pass
+
+    def _send_upstream_error(self, exc: Exception):
+        if isinstance(exc, ThrottledError):
+            retry_after = str(exc.retry_after or CONFIG.get("throttle_cooldown_sec", 420))
+            self.send_json(
+                _error_body(
+                    "Gemini upstream is rate limiting this IP; retry later",
+                    "rate_limit_error",
+                    "upstream_throttled",
+                ),
+                429,
+                extra_headers={"Retry-After": retry_after},
+            )
+            return
+        if isinstance(exc, UpstreamError):
+            status = exc.status if 400 <= exc.status < 600 else 502
+            self.send_json(_error_body(exc.message, "upstream_error", exc.code), status)
+            return
+        log(f"Unhandled upstream error: {type(exc).__name__}: {exc}")
+        self.send_json(_error_body("internal server error", "server_error", "internal_error"), 500)
+
+    def _sse_error_payload(self, exc: Exception) -> str:
+        if isinstance(exc, ThrottledError):
+            message = "Gemini upstream is rate limiting this IP; retry later"
+            code = "upstream_throttled"
+        elif isinstance(exc, UpstreamError):
+            message = exc.message
+            code = exc.code
+        else:
+            message = "internal server error"
+            code = "internal_error"
+        return json.dumps(_error_body(message, "upstream_error", code), ensure_ascii=False)
 
     # ─── /v1/chat/completions ─────────────────────────────────────────────────
 
     def _handle_chat(self, body: bytes):
         req = self._parse_body(body)
-        if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+        if not isinstance(req, dict):
+            self.send_json(_error_body("invalid JSON"), 400)
             return
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self.send_json(_error_body(err), 400)
             return
 
         tools = req.get("tools")
         tool_choice = req.get("tool_choice", "auto")
         prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty prompt"}}, 400)
+            self.send_json(_error_body("empty prompt"), 400)
             return
 
         stream = req.get("stream", False)
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         try:
             file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+        except Exception as exc:
+            self._send_upstream_error(exc)
             return
 
         if stream and (not tools or tool_choice == "none"):
-            try:
-                self._start_sse()
-                first_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }],
-                }
-                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
-                self.wfile.flush()
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-                end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                       "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-                self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as e:
-                log(f"Stream error: {e}")
+            self._stream_chat(cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields)
             return
 
         try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+        except Exception as exc:
+            self._send_upstream_error(exc)
             return
 
+        text = completion.text
         tool_calls = None
         if tools and text and tool_choice != "none":
             text, tool_calls = parse_tool_calls(text)
+        if not text and not tool_calls:
+            self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
+            return
         msg = {"role": "assistant", "content": text or None}
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        finish = "tool_calls" if tool_calls else "stop"
+        finish = "tool_calls" if tool_calls else completion.finish_reason
 
         if stream:
             self._start_sse()
@@ -257,21 +367,58 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 "id": cid, "object": "chat.completion", "created": int(time.time()),
                 "model": model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                          "total_tokens": (len(prompt)+len(text or ""))//4},
+                "usage": _zero_usage(),
             })
+
+    def _stream_chat(self, cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields):
+        try:
+            self._start_sse()
+            first_chunk = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model_name,
+                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+            }
+            self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+            self.wfile.flush()
+            finish_reason = "stop"
+            for event in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                if event.get("type") == "delta":
+                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                             "model": model_name,
+                             "choices": [{"index": 0, "delta": {"content": event["text"]}, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                elif event.get("type") == "done":
+                    finish_reason = event.get("finish_reason") or "stop"
+            end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                   "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+            self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            log(f"Stream error: {type(exc).__name__}: {exc}")
+            try:
+                self.wfile.write(f"data: {self._sse_error_payload(exc)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
 
     def _handle_responses(self, body: bytes):
         req = self._parse_body(body)
-        if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+        if not isinstance(req, dict):
+            self.send_json(_error_body("invalid JSON"), 400)
             return
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self.send_json(_error_body(err), 400)
             return
 
         input_items = req.get("input", [])
@@ -306,7 +453,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         m = {"role": "assistant", "content": text_acc or None}
                         if tc_list:
                             m["tool_calls"] = [{"id": tc.get("call_id", f"call_{i}"), "type": "function",
-                                                "function": {"name": tc.get("name",""), "arguments": tc.get("arguments","{}")}}
+                                                "function": {"name": tc.get("name", ""), "arguments": tc.get("arguments", "{}")}}
                                                for i, tc in enumerate(tc_list)]
                         messages.append(m)
                     else:
@@ -320,19 +467,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
         tool_choice = req.get("tool_choice", "auto")
         prompt, images = messages_to_prompt(messages, tools, tool_choice)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty input"}}, 400)
+            self.send_json(_error_body("empty input"), 400)
             return
 
         try:
             file_refs = _upload_images(images)
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+        except Exception as exc:
+            self._send_upstream_error(exc)
             return
 
+        text = completion.text
         tool_calls = None
         if tools and text and tool_choice != "none":
             text, tool_calls = parse_tool_calls(text)
+        if not text and not tool_calls:
+            self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
+            return
 
         rid = f"resp_{uuid.uuid4().hex[:16]}"
         mid = f"msg_{uuid.uuid4().hex[:12]}"
@@ -352,44 +503,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
             def emit(event_type, **fields):
                 nonlocal sequence_number
                 sequence_number += 1
-                event = {
-                    "type": event_type,
-                    "sequence_number": sequence_number,
-                    **fields,
-                }
-                self.wfile.write(
-                    f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode()
-                )
+                event = {"type": event_type, "sequence_number": sequence_number, **fields}
+                self.wfile.write(f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode())
 
-            usage = {
-                "input_tokens": len(prompt) // 4,
-                "output_tokens": len(text or "") // 4,
-                "total_tokens": (len(prompt) + len(text or "")) // 4,
-            }
             base_response = {
                 "id": rid,
                 "object": "response",
                 "created_at": int(time.time()),
                 "model": model_name,
             }
-            emit(
-                "response.created",
-                response={
-                    **base_response,
-                    "status": "in_progress",
-                    "output": [],
-                    "usage": None,
-                },
-            )
-            emit(
-                "response.in_progress",
-                response={
-                    **base_response,
-                    "status": "in_progress",
-                    "output": [],
-                    "usage": None,
-                },
-            )
+            emit("response.created", response={**base_response, "status": "in_progress", "output": [], "usage": None})
+            emit("response.in_progress", response={**base_response, "status": "in_progress", "output": [], "usage": None})
             for output_index, item in enumerate(output):
                 if item["type"] == "function_call":
                     pending_item = {
@@ -400,28 +524,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         "arguments": "",
                         "status": "in_progress",
                     }
-                    emit(
-                        "response.output_item.added",
-                        output_index=output_index,
-                        item=pending_item,
-                    )
-                    emit(
-                        "response.function_call_arguments.delta",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        delta=item["arguments"],
-                    )
-                    emit(
-                        "response.function_call_arguments.done",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        arguments=item["arguments"],
-                    )
-                    emit(
-                        "response.output_item.done",
-                        output_index=output_index,
-                        item=item,
-                    )
+                    emit("response.output_item.added", output_index=output_index, item=pending_item)
+                    emit("response.function_call_arguments.delta", item_id=item["id"],
+                         output_index=output_index, delta=item["arguments"])
+                    emit("response.function_call_arguments.done", item_id=item["id"],
+                         output_index=output_index, arguments=item["arguments"])
+                    emit("response.output_item.done", output_index=output_index, item=item)
                 elif item["type"] == "message":
                     pending_item = {
                         "type": "message",
@@ -430,73 +538,43 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         "status": "in_progress",
                         "content": [],
                     }
-                    emit(
-                        "response.output_item.added",
-                        output_index=output_index,
-                        item=pending_item,
-                    )
+                    emit("response.output_item.added", output_index=output_index, item=pending_item)
                     for content_index, content_part in enumerate(item["content"]):
                         event_fields = {
                             "item_id": item["id"],
                             "output_index": output_index,
                             "content_index": content_index,
                         }
-                        emit(
-                            "response.content_part.added",
-                            **event_fields,
-                            part={
-                                "type": "output_text",
-                                "text": "",
-                                "annotations": [],
-                            },
-                        )
-                        emit(
-                            "response.output_text.delta",
-                            **event_fields,
-                            delta=content_part["text"],
-                        )
-                        emit(
-                            "response.output_text.done",
-                            **event_fields,
-                            text=content_part["text"],
-                        )
-                        emit(
-                            "response.content_part.done",
-                            **event_fields,
-                            part=content_part,
-                        )
-                    emit(
-                        "response.output_item.done",
-                        output_index=output_index,
-                        item=item,
-                    )
-            emit(
-                "response.completed",
-                response={
-                    **base_response,
-                    "status": "completed",
-                    "output": output,
-                    "usage": usage,
-                },
-            )
+                        emit("response.content_part.added", **event_fields,
+                             part={"type": "output_text", "text": "", "annotations": []})
+                        emit("response.output_text.delta", **event_fields, delta=content_part["text"])
+                        emit("response.output_text.done", **event_fields, text=content_part["text"])
+                        emit("response.content_part.done", **event_fields, part=content_part)
+                    emit("response.output_item.done", output_index=output_index, item=item)
+            emit("response.completed", response={
+                **base_response,
+                "status": "completed",
+                "output": output,
+                "usage": _zero_responses_usage(),
+            })
             self.wfile.flush()
         else:
-            self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
-                            "model": model_name, "output": output,
-                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}})
+            self.send_json({
+                "id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
+                "model": model_name, "output": output,
+                "usage": _zero_responses_usage(),
+            })
 
     # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
 
-    def _handle_google_generate(self, body: bytes, stream: bool):
+    def _handle_google_generate(self, body: bytes, stream: bool, model_name: str = None):
         req = self._parse_body(body)
-        if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+        if not isinstance(req, dict):
+            self.send_json(_error_body("invalid JSON"), 400)
             return
-        m = re.match(r'/v1beta/models/([^:?]+)', self.path)
-        model_name = m.group(1) if m else CONFIG["default_model"]
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name)
+        model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name or CONFIG["default_model"])
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self.send_json(_error_body(err), 400)
             return
 
         tool_config = req.get("toolConfig", {})
@@ -504,57 +582,56 @@ class GeminiHandler(BaseHTTPRequestHandler):
         has_tools = bool(req.get("tools")) and fc_mode != "NONE"
         prompt, images = google_contents_to_prompt(req)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty content"}}, 400)
+            self.send_json(_error_body("empty content"), 400)
             return
 
         try:
             file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+        except Exception as exc:
+            self._send_upstream_error(exc)
             return
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
 
         if stream and not has_tools:
             try:
                 self._start_sse()
-                full_text = ""
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    if not delta:
-                        continue
-                    full_text += delta
-                    chunk_obj = {
-                        "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
-                        "modelVersion": model_name,
-                    }
-                    self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
+                finish_reason = "STOP"
+                for event in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                    if event.get("type") == "delta" and event.get("text"):
+                        chunk_obj = {
+                            "candidates": [{"content": {"parts": [{"text": event["text"]}], "role": "model"}, "index": 0}],
+                            "modelVersion": model_name,
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                    elif event.get("type") == "done":
+                        finish_reason = "MAX_TOKENS" if event.get("finish_reason") == "length" else "STOP"
                 final_chunk = {
-                    "candidates": [{"finishReason": "STOP", "index": 0}],
-                    "usageMetadata": {
-                        "promptTokenCount": len(prompt) // 4,
-                        "candidatesTokenCount": len(full_text) // 4,
-                        "totalTokenCount": (len(prompt) + len(full_text)) // 4,
-                    },
+                    "candidates": [{"finishReason": finish_reason, "index": 0}],
                     "modelVersion": model_name,
                 }
                 self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception as e:
-                log(f"Google stream error: {e}")
+            except Exception as exc:
+                log(f"Google stream error: {type(exc).__name__}: {exc}")
+                try:
+                    self.wfile.write(f"data: {self._sse_error_payload(exc)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             return
 
         try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+        except Exception as exc:
+            self._send_upstream_error(exc)
             return
 
-        if not text:
-            log("Warning: empty response from Gemini")
-
+        text = completion.text
         response_parts = []
+        function_calls = []
         if has_tools and text:
             clean_text, function_calls = parse_google_function_calls(text)
             if function_calls:
@@ -564,22 +641,20 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     response_parts.append({"functionCall": {"name": fc["name"], "args": fc["args"]}})
             else:
                 response_parts.append({"text": text})
-        else:
-            response_parts.append({"text": text or "I apologize, but I was unable to generate a response. Please try again."})
+        elif text:
+            response_parts.append({"text": text})
+        if not response_parts:
+            self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
+            return
 
+        finish_reason = "MAX_TOKENS" if completion.finish_reason == "length" else "STOP"
         candidate = {
             "content": {"parts": response_parts, "role": "model"},
-            "finishReason": "STOP",
+            "finishReason": finish_reason,
             "index": 0,
-        }
-        usage = {
-            "promptTokenCount": len(prompt) // 4,
-            "candidatesTokenCount": len(text or "") // 4,
-            "totalTokenCount": (len(prompt) + len(text or "")) // 4,
         }
         response_obj = {
             "candidates": [candidate],
-            "usageMetadata": usage,
             "modelVersion": model_name,
         }
 
@@ -594,3 +669,4 @@ class GeminiHandler(BaseHTTPRequestHandler):
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
