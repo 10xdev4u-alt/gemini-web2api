@@ -1,3 +1,10 @@
+> **注意**：本仓库是个人加固分支（hardened personal fork），英文版 [README.md](README.md) 是唯一权威文档。
+> 下文中文说明已过时，可能仍声称支持本分支实际不可用的功能（工具调用、模型选择、思考深度、多轮状态、图片输入等）。
+> 请以 README.md 为准。
+>
+> **Note:** this is a hardened personal fork. The English [README.md](README.md) is the authoritative document;
+> the Chinese text below is outdated and may claim features that do not work on the anonymous endpoint.
+
 # gemini-web2api
 
 <p align="center">
