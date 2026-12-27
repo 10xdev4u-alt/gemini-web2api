@@ -151,6 +151,46 @@ def test_empty_body_raises_instead_of_empty_completion():
     assert exc.value.code == "empty_response"
 
 
+def test_candidate_that_cleans_to_nothing_is_an_empty_response():
+    parsed = parse_body(envelope(make_inner('<FollowUp label="more" query="q"/>')))
+    assert parsed.has_candidate is True
+    with pytest.raises(UpstreamError) as exc:
+        completion_from_parsed(parsed)
+    assert exc.value.code == "empty_response"
+
+
+def test_stream_consumption_rejects_non_prefix_rewrite():
+    from gemini_web2api.gemini import _consume_stream_line
+
+    raw = (FIXTURES / "blocked.txt").read_text(errors="replace")
+    emitted, holder, deltas = "", {}, []
+    raised = None
+    for line in raw.split("\n"):
+        try:
+            emitted, delta = _consume_stream_line(line, emitted, holder)
+        except UpstreamError as exc:
+            raised = exc
+            break
+        if delta:
+            deltas.append(delta)
+    assert raised is not None
+    assert raised.code == "upstream_rewrite"
+    assert "".join(deltas).startswith("I cannot provide instructions")
+    assert "guidelines" not in "".join(deltas)
+
+
+def test_stream_consumption_emits_prefix_extensions_only():
+    from gemini_web2api.gemini import _consume_stream_line
+
+    holder = {}
+    emitted, d1 = _consume_stream_line(envelope(make_inner("Hel", state=STREAMING_STATE)), "", holder)
+    emitted, d2 = _consume_stream_line(envelope(make_inner("Hello", state=FINAL_STATE)), emitted, holder)
+    emitted, d3 = _consume_stream_line(envelope(make_inner("Hell", state=FINAL_STATE)), emitted, holder)
+    assert (d1, d2, d3) == ("Hel", "lo", None)
+    assert emitted == "Hello"
+    assert holder["state"] == FINAL_STATE
+
+
 def test_throttle_error_envelope_maps_to_429():
     err_line = json.dumps([["er", None, None, None, None, 405, None, None, None, 9]])
     body = framed(err_line, json.dumps([["e", 4, None, None, 140]]))

@@ -1,5 +1,6 @@
 """HTTP server: OpenAI-compatible API endpoints."""
 import hmac
+import itertools
 import json
 import re
 import time
@@ -44,6 +45,29 @@ def _zero_responses_usage() -> dict:
 
 def _error_body(message, err_type="invalid_request_error", code=None):
     return {"error": {"message": message, "type": err_type, "code": code}}
+
+
+def _declared_tool_names(tools) -> set:
+    names = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _declared_google_tool_names(req: dict) -> set:
+    names = set()
+    for group in req.get("tools") or []:
+        if not isinstance(group, dict):
+            continue
+        for fn in group.get("functionDeclarations") or []:
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
+                names.add(fn["name"])
+    return names
 
 
 def _upload_images(images: list) -> list:
@@ -213,11 +237,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         try:
             path = self._raw_path()
             if path == "/":
-                self.send_json({
-                    "status": "ok",
-                    "version": __version__,
-                    "models": list(PUBLIC_MODELS.keys()),
-                })
+                self.send_json({"status": "ok"})
                 return
             if not self._require_auth():
                 return
@@ -346,7 +366,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         text = completion.text
         tool_calls = None
         if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+            text, tool_calls = parse_tool_calls(text, _declared_tool_names(tools))
         if not text and not tool_calls:
             self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
             return
@@ -371,6 +391,14 @@ class GeminiHandler(BaseHTTPRequestHandler):
             })
 
     def _stream_chat(self, cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields):
+        events = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+        try:
+            first_event = next(events, None)
+        except Exception as exc:
+            self._send_upstream_error(exc)
+            return
+        if first_event is not None:
+            events = itertools.chain([first_event], events)
         try:
             self._start_sse()
             first_chunk = {
@@ -383,7 +411,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
             self.wfile.flush()
             finish_reason = "stop"
-            for event in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+            for event in events:
                 if event.get("type") == "delta":
                     chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                              "model": model_name,
@@ -480,7 +508,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         text = completion.text
         tool_calls = None
         if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+            text, tool_calls = parse_tool_calls(text, _declared_tool_names(tools))
         if not text and not tool_calls:
             self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
             return
@@ -593,10 +621,18 @@ class GeminiHandler(BaseHTTPRequestHandler):
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
 
         if stream and not has_tools:
+            events = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+            try:
+                first_event = next(events, None)
+            except Exception as exc:
+                self._send_upstream_error(exc)
+                return
+            if first_event is not None:
+                events = itertools.chain([first_event], events)
             try:
                 self._start_sse()
                 finish_reason = "STOP"
-                for event in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                for event in events:
                     if event.get("type") == "delta" and event.get("text"):
                         chunk_obj = {
                             "candidates": [{"content": {"parts": [{"text": event["text"]}], "role": "model"}, "index": 0}],
@@ -633,7 +669,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         response_parts = []
         function_calls = []
         if has_tools and text:
-            clean_text, function_calls = parse_google_function_calls(text)
+            clean_text, function_calls = parse_google_function_calls(text, _declared_google_tool_names(req))
             if function_calls:
                 if clean_text:
                     response_parts.append({"text": clean_text})

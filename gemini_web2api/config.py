@@ -11,7 +11,7 @@ DEFAULT_CONFIG = {
     "gemini_bl": "boq_gemini-web-uiserver_20261218.13_p0",
     "auth_user": None,
     "xsrf_token": None,
-    "default_model": "gemini-3.6-flash",
+    "default_model": "gemini-web",
     "log_requests": True,
     "cookie_file": None,
     "proxy": None,
@@ -35,8 +35,17 @@ def is_loopback_host(host: str) -> bool:
 def load_config(path: str = None):
     """Load config from JSON file."""
     if path and os.path.exists(path):
-        with open(path) as f:
-            CONFIG.update(json.load(f))
+        try:
+            with open(path) as f:
+                CONFIG.update(json.load(f))
+        except PermissionError:
+            raise SystemExit(
+                f"Cannot read config file {path}: permission denied. "
+                "In the container the image runs as UID 10001, so a host file "
+                "mounted with mode 0600 owned by another UID is unreadable. "
+                "Grant that UID read access, e.g. `sudo chown 10001:10001 config.json` "
+                "or `sudo setfacl -m u:10001:r config.json`."
+            )
     return CONFIG
 
 

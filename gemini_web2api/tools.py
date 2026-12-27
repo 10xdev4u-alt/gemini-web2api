@@ -199,11 +199,15 @@ def _tool_arguments(raw) -> str:
     return json.dumps(raw, ensure_ascii=False)
 
 
-def parse_tool_calls(text: str) -> tuple:
+def parse_tool_calls(text: str, declared_names=None) -> tuple:
     """Extract tool_call blocks. Returns (clean_text, tool_calls_list).
 
-    Malformed blocks are left in the text rather than silently deleted.
+    Malformed blocks are left in the text rather than silently deleted. When
+    ``declared_names`` is given, a plain ```json fence only counts as a call
+    when its ``name`` is one of those declared functions; other JSON fences
+    stay in the answer text.
     """
+    declared = None if declared_names is None else set(declared_names)
     tool_calls = []
     spans = []
     pattern = re.compile(r'```(tool_call|json)\s*\n?(.*?)```', re.DOTALL)
@@ -216,6 +220,8 @@ def parse_tool_calls(text: str) -> tuple:
         if not isinstance(data, dict) or not data.get("name"):
             continue
         if fence == "json" and "arguments" not in data and "args" not in data:
+            continue
+        if fence == "json" and declared is not None and data["name"] not in declared:
             continue
         tool_calls.append({
             "id": f"call_{uuid.uuid4().hex[:8]}",
@@ -347,23 +353,29 @@ def google_contents_to_prompt(req: dict) -> tuple:
     return "\n\n".join(p for p in parts if p), images
 
 
-def parse_google_function_calls(text: str) -> tuple:
+def parse_google_function_calls(text: str, declared_names=None) -> tuple:
     """Extract function_call blocks from model output.
 
     Handles fenced blocks (``function_call``/``tool_call``/``json``), a bare
-    ``function_call`` line, and a raw JSON object with a ``name`` key.
+    ``function_call`` line, and a raw JSON object with a ``name`` key. With
+    ``declared_names`` given, the ambiguous forms (a plain ```json fence or a
+    bare JSON object) only count as calls when the name was declared.
     """
+    declared = None if declared_names is None else set(declared_names)
     function_calls = []
     spans = []
-    fence_pattern = re.compile(r'```(?:function_call|tool_call|json)\s*\n?(.*?)```', re.DOTALL)
+    fence_pattern = re.compile(r'```(function_call|tool_call|json)\s*\n?(.*?)```', re.DOTALL)
     for match in fence_pattern.finditer(text):
+        fence = match.group(1)
         try:
-            data = json.loads(match.group(1).strip())
+            data = json.loads(match.group(2).strip())
         except json.JSONDecodeError:
             continue
         if not isinstance(data, dict) or not data.get("name"):
             continue
         if "args" not in data and "arguments" not in data:
+            continue
+        if fence == "json" and declared is not None and data["name"] not in declared:
             continue
         function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments"))})
         spans.append((match.start(), match.end()))
@@ -399,6 +411,7 @@ def parse_google_function_calls(text: str) -> tuple:
         except json.JSONDecodeError:
             data = None
         if isinstance(data, dict) and data.get("name") and ("args" in data or "arguments" in data):
-            function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments", {}))})
-            clean = ""
+            if declared is None or data["name"] in declared:
+                function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments", {}))})
+                clean = ""
     return clean, function_calls

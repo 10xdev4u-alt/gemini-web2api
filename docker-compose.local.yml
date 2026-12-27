@@ -1,3 +1,6 @@
+# The mounted ./config.json must set "host": "0.0.0.0" (127.0.0.1 inside a
+# container is unreachable through a published port), a non-empty "api_keys",
+# and be readable by container UID 10001 -- see "Docker caveat" in README.md.
 services:
   gemini-web2api:
     build: .
