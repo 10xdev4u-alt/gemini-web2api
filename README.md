@@ -179,25 +179,62 @@ UID 10001, and startup fails with a permission error. Either
 `sudo chown 10001:10001 config.json` (keeps it private to that UID) or
 `sudo setfacl -m u:10001:r config.json`; do not make the file world-readable.
 
-## Cloudflare Worker (unmaintained contrib port)
+## Cloudflare Worker
 
-`cloudflare/worker.js` is kept for reference only. It is an **unmaintained
-contrib port**, chat-completions-only, and has known data-loss/spec bugs
-documented in the crew report `NEWG-102.md`:
+`cloudflare/worker.js` is a maintained, compact port of the hardened Python
+semantics (auth, parser, framing, finish states, tool calling, error mapping).
+It runs on Cloudflare Workers and is tested offline by
+`cloudflare/parity.test.mjs`, which replays the real captures in
+`tests/fixtures/` through a stubbed upstream and compares the delivered text
+and finish reasons with the Python parser.
 
-- any frame that is not strictly longer than the previous one is dropped (one
-  global `prevText` that is never reset per part);
-- the last buffered response line is never parsed;
-- `/v1beta` has no tool support (only `parts[].text` is read);
-- `/v1/responses` ignores `stream` and always returns JSON;
-- missing multimodal input, `gemini-3.7-flash`, `gemini-3.1-pro-enhanced`,
-  `temporary_chats` and `extra` fields;
-- illegal `finish_reason: "error"`, malformed `tool_calls` without a name, no
-  upstream read timeout, and a per-isolate rate limiter that is not a real
-  control;
-- no `tool_choice` and no streaming fix for the above.
+### Deploy
 
-Use the Python implementation. The Worker is **not** fixed in this fork.
+```bash
+npm install -g wrangler        # or use npx wrangler
+wrangler login
+wrangler secret put API_KEYS   # required JSON array, e.g. ["sk-your-key"]
+wrangler secret put COOKIE_STRING   # optional; "|"-separated for rotation
+wrangler secret put SAPISID         # optional; "|"-separated
+wrangler deploy                # uses wrangler.toml -> cloudflare/worker.js
+```
+
+Then point a client at `https://<worker>.<account>.workers.dev/v1` with the
+key from `API_KEYS`. Prefer secrets over plain `[vars]`; `API_KEYS` is
+required and the Worker fails closed without it. If you deploy by pasting into
+the dashboard, paste `cloudflare/worker.js` unchanged and configure the same
+variables in the dashboard.
+
+### What it does and does not do
+
+It mirrors the Python server for: `/v1/chat/completions` (streaming and
+non-streaming), `/v1/responses` (including the Responses SSE event stream and
+tool calls), `/v1beta/models/{model}:generateContent` and
+`:streamGenerateContent` (including prompt-emulated tool calling),
+`/v1/models` and `/v1beta/models` (advertising only `gemini-web`; legacy
+aliases resolve but are not listed), `GET /` as the only public route, auth on
+every other route, body cap, same-origin CORS by default, upstream
+`405`/`er[9]=9` throttling mapped to HTTP `429` with `Retry-After`, `rt=c`
+framing and unframed fallback, all `wrb.fr` envelopes, `candidate[8]` finish
+states, and UI/code-reference markup stripping.
+
+It deliberately does **not** support image input (OpenAI `image_url` parts or
+Google `inlineData`): those requests are refused with HTTP `501`, never
+silently dropped. There is no cookie-file loading, no outbound proxy, no
+in-isolate rate limiter (use Cloudflare's rate-limiting binding if you need
+one), and the browser UA is fixed like the Python server. Throttle cooldown is
+per isolate, so it is best-effort across a fleet.
+
+### Limits worth knowing
+
+- **5 KB env-var cap.** Workers caps a single variable at 5 KB. A logged-in
+  Gemini cookie jar is typically 1.5–3 KB, so `COOKIE_STRING` with `|`-separated
+  cookies fits roughly two accounts before truncation.
+- **Free-plan CPU.** Workers Free allows 10 ms CPU per request; parsing a
+  300 kB Gemini answer measured ~12 ms in Node. Long "thinking" answers can hit
+  Error 1102 on Free. Use a Paid plan (30 s CPU) for anything serious.
+- Cookies equal account access: keep `COOKIE_STRING`/`SAPISID` in secrets and
+  rotate them when they expire.
 
 ## Terms of service and account risk
 
@@ -216,6 +253,7 @@ information, not legal advice.
 ```bash
 pip install pytest httpx
 python -m pytest -q
+node cloudflare/parity.test.mjs   # offline Worker parity tests
 ```
 
 All tests are offline: they use golden response captures in

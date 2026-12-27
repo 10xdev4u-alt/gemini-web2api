@@ -1,0 +1,18 @@
+name = "gemini-web2api"
+main = "cloudflare/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# Non-secret defaults only. Never put API_KEYS, COOKIE_STRING or SAPISID here:
+#   wrangler secret put API_KEYS        # e.g. ["sk-..."]
+#   wrangler secret put COOKIE_STRING   # optional, "|"-separated
+#   wrangler secret put SAPISID         # optional, "|"-separated
+# NOTE: Workers caps a single env value at 5 KB, and a logged-in Gemini cookie
+# jar is typically 1.5-3 KB, so COOKIE_STRING fits roughly two accounts.
+GEMINI_BL = "boq_gemini-web-uiserver_20261218.13_p0"
+DEFAULT_MODEL = "gemini-web"
+LOG_REQUESTS = "1"
