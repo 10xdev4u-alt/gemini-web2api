@@ -2,8 +2,8 @@
 import argparse
 import os
 
-from .config import CONFIG, load_config, find_config
-from .models import MODELS
+from .config import CONFIG, is_loopback_host, load_config, find_config
+from .models import PUBLIC_MODELS
 from .gemini import HAS_HTTPX
 from .server import GeminiHandler, ThreadedServer
 from . import __version__
@@ -29,15 +29,29 @@ def main():
     if args.proxy:
         CONFIG["proxy"] = args.proxy
 
+    host = CONFIG["host"]
+    keys = CONFIG.get("api_keys") or []
+    if not keys and not is_loopback_host(host):
+        raise SystemExit(
+            "Refusing to start: api_keys is empty and host is not loopback. "
+            "Set api_keys in config.json or bind 127.0.0.1."
+        )
+    if not keys:
+        print("WARNING: api_keys is empty. The server is open to any client that can reach it.")
+        print("         It is bound to loopback; do not expose it on a network.")
+    elif any(k == "sk-gemini" for k in keys):
+        print("WARNING: api_keys contains the published example key 'sk-gemini'. Replace it.")
+
     port = CONFIG["port"]
-    server = ThreadedServer((CONFIG["host"], port), GeminiHandler)
+    server = ThreadedServer((host, port), GeminiHandler)
     print(f"gemini-web2api v{__version__}")
-    print(f"  Listening: http://0.0.0.0:{port}")
-    print(f"  Base URL:  http://localhost:{port}/v1")
-    print(f"  Models:    {', '.join(MODELS.keys())}")
+    print(f"  Listening: http://{host}:{port}")
+    print(f"  Base URL:  http://{'localhost' if host in ('127.0.0.1', 'localhost') else host}:{port}/v1")
+    print(f"  Models:    {', '.join(PUBLIC_MODELS.keys())} (one anonymous backend model)")
+    print(f"  Auth:      {'api keys configured' if keys else 'DISABLED (open)'}")
     print(f"  Cookie:    {'yes' if CONFIG.get('cookie_file') else 'none (anonymous)'}")
     print(f"  Proxy:     {CONFIG.get('proxy') or 'system env'}")
-    print(f"  Streaming: {'httpx (true streaming)' if HAS_HTTPX else 'urllib (buffered)'}")
+    print(f"  Streaming: {'httpx (relay)' if HAS_HTTPX else 'urllib (buffered)'}")
     print(f"  Temporary: {'yes' if CONFIG.get('temporary_chats', False) else 'no'}")
     print()
     try:

@@ -1,15 +1,20 @@
-"""Multimodal: Scotty resumable upload for Gemini image input."""
-import json
-import base64
-import urllib.request
-import urllib.parse
-import time
-import ssl
+"""Multimodal: image fetch guard and Scotty resumable upload."""
+import ipaddress
 import re
+import socket
+import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse
 
 from .config import CONFIG
-from .gemini import load_cookie, make_sapisidhash, _get_ssl_ctx, log
+from .gemini import (
+    _NoRedirectHandler,
+    _get_ssl_ctx,
+    load_cookie,
+    log,
+    make_sapisidhash,
+)
 
 
 def _get_page_tokens() -> dict:
@@ -95,7 +100,6 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
     ctx = _get_ssl_ctx()
     proxy = CONFIG.get("proxy")
 
-    # Step 1: Initiate resumable upload
     start_headers = {
         "Push-ID": push_id,
         "X-Tenant-Id": "bard-storage",
@@ -126,11 +130,10 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
 
     upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
     if not upload_url:
-        raise RuntimeError(f"No upload URL in response headers: {dict(resp.headers)}")
+        raise RuntimeError("upload session response had no upload URL")
 
     log(f"Upload session started: {upload_url[:80]}...")
 
-    # Step 2: Upload file data + finalize
     upload_headers = {
         "X-Goog-Upload-Command": "upload, finalize",
         "X-Goog-Upload-Offset": "0",
@@ -146,30 +149,74 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
 
     file_ref = resp2.read().decode().strip()
     if not file_ref or not file_ref.startswith("/"):
-        raise RuntimeError(f"Invalid file reference: {file_ref[:100]}")
+        raise RuntimeError("upload returned an invalid file reference")
 
     log(f"Image uploaded: {filename} -> {file_ref[:50]}...")
     return file_ref
 
 
+def is_forbidden_ip(address: str) -> bool:
+    """True for loopback/private/link-local/reserved/multicast destinations."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def is_allowed_image_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return False
+    addresses = {info[4][0] for info in infos}
+    if not addresses:
+        return False
+    return not any(is_forbidden_ip(addr) for addr in addresses)
+
+
 def fetch_image_bytes(url: str) -> bytes:
-    """Fetch image from URL."""
+    """Fetch a remote image with SSRF guards: public IPs only, no redirects, capped size."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         log(f"Image fetch skipped for unsupported URL scheme: {parsed.scheme or 'none'}")
         return b""
+    if not is_allowed_image_url(url):
+        log("Image fetch blocked: destination is not a public http(s) address")
+        return b""
+    max_bytes = int(CONFIG.get("max_image_bytes", 5 * 1024 * 1024))
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        handlers = [urllib.request.HTTPSHandler(context=_get_ssl_ctx()), _NoRedirectHandler()]
         proxy = CONFIG.get("proxy")
         if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=30)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=30)
-        return resp.read()
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        resp = opener.open(req, timeout=30)
+        if getattr(resp, "status", 200) in (301, 302, 303, 307, 308):
+            log("Image fetch blocked: redirects are not followed")
+            return b""
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            log("Image fetch blocked: response exceeds size cap")
+            return b""
+        return data
+    except urllib.error.HTTPError as e:
+        log(f"Image fetch failed with HTTP {e.code}")
+        return b""
     except Exception as e:
         log(f"Image fetch failed: {e}")
         return b""

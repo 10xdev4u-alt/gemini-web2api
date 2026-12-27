@@ -192,7 +192,11 @@ class StreamingEndpointTests(unittest.TestCase):
 
     @mock.patch("gemini_web2api.server.generate_stream")
     def test_chat_stream_starts_with_assistant_role(self, generate_stream):
-        generate_stream.return_value = iter(["hel", "lo"])
+        generate_stream.return_value = iter([
+            {"type": "delta", "text": "hel"},
+            {"type": "delta", "text": "lo"},
+            {"type": "done", "finish_reason": "stop"},
+        ])
 
         status, headers, body = self.post_json(
             "/v1/chat/completions",
@@ -330,9 +334,12 @@ class StreamingEndpointTests(unittest.TestCase):
         )
 
         self.assertEqual(status, 502)
-        self.assertIn("image upload failed: upload denied", json.loads(body)["error"]["message"])
+        self.assertIn("image upload failed", json.loads(body)["error"]["message"])
 
-    @mock.patch("gemini_web2api.server.generate_stream", return_value=iter(["streamed"]))
+    @mock.patch(
+        "gemini_web2api.server.generate_stream",
+        return_value=iter([{"type": "delta", "text": "streamed"}, {"type": "done", "finish_reason": "stop"}]),
+    )
     def test_google_stream_generate_content_uses_sse(self, _generate_stream):
         status, headers, body = self.post_json(
             "/v1beta/models/gemini-3.6-flash:streamGenerateContent",

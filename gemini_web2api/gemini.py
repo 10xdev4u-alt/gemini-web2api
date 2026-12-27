@@ -1,13 +1,15 @@
-"""Gemini StreamGenerate protocol implementation with httpx streaming."""
-import json
-import time
-import uuid
-import re
-import urllib.request
-import urllib.parse
-import ssl
-import os
+"""Gemini StreamGenerate transport: request building, retries, throttling."""
 import hashlib
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
 try:
     import httpx
@@ -16,16 +18,37 @@ except ImportError:
     HAS_HTTPX = False
 
 from .config import CONFIG
+from .wire import (
+    DEFAULT_COOLDOWN_SEC,
+    FINAL_STATE,
+    Completion,
+    ThrottledError,
+    UpstreamError,
+    clean_text,
+    completion_from_parsed,
+    error_from_body,
+    parse_body,
+    parse_stream_line,
+)
 
 _ssl_ctx = None
 _cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
 _httpx_client = None
+_cooldown_until = 0.0
+
+_KEY_QUERY_RE = re.compile(r'(?i)([?&]key=)[^&\s"]+')
+_NON_RETRYABLE = {"upstream_rejected", "bard_error_info", "empty_response"}
+
+
+def sanitize_log(msg: str) -> str:
+    text = _KEY_QUERY_RE.sub(r"\1[redacted]", str(msg))
+    text = text.replace("\r", " ").replace("\n", " ")
+    return text
 
 
 def log(msg: str):
     if CONFIG["log_requests"]:
-        import sys
-        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {sanitize_log(msg)}\n")
         sys.stderr.flush()
 
 
@@ -41,8 +64,43 @@ def _get_httpx_client():
     if _httpx_client is None and HAS_HTTPX:
         proxy = CONFIG.get("proxy")
         transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-        _httpx_client = httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True)
+        _httpx_client = httpx.Client(
+            transport=transport,
+            timeout=CONFIG["request_timeout_sec"],
+            verify=True,
+            follow_redirects=False,
+        )
     return _httpx_client
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def _urllib_opener():
+    handlers = [urllib.request.HTTPSHandler(context=_get_ssl_ctx()), _NoRedirectHandler()]
+    proxy = CONFIG.get("proxy")
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
+
+
+def reset_cooldown():
+    global _cooldown_until
+    _cooldown_until = 0.0
+
+
+def _set_cooldown(seconds=None):
+    global _cooldown_until
+    delay = seconds or CONFIG.get("throttle_cooldown_sec", DEFAULT_COOLDOWN_SEC)
+    _cooldown_until = time.time() + max(1, int(delay))
+
+
+def _check_cooldown():
+    remaining = _cooldown_until - time.time()
+    if remaining > 0:
+        raise ThrottledError(retry_after=int(remaining) + 1)
 
 
 def load_cookie() -> tuple:
@@ -78,7 +136,6 @@ def make_sapisidhash(sapisid: str) -> str:
 
 
 def _account_prefix() -> str:
-    """Return the Gemini account path prefix for non-default Google accounts."""
     auth_user = CONFIG.get("auth_user")
     if auth_user is None or auth_user == "":
         return ""
@@ -105,9 +162,7 @@ def _build_headers() -> dict:
 
 
 def _apply_chat_persistence_flags(inner: list) -> None:
-    """Apply Gemini Web persistence flags to an outgoing request payload."""
     if CONFIG.get("temporary_chats", False):
-        # Match Gemini Web temporary-chat requests.
         inner[41] = [1]
         inner[45] = 1
     else:
@@ -157,124 +212,153 @@ def _get_url() -> str:
     )
 
 
-def clean_text(text: str, strip: bool = True) -> str:
-    text = re.sub(
-        r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
-        '', text, flags=re.DOTALL
-    )
-    text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
-    return text.strip() if strip else text
+def _error_for_http(status: int, raw: str, location: str = "") -> UpstreamError:
+    if status in (301, 302, 303, 307, 308):
+        return ThrottledError(retry_after=CONFIG.get("throttle_cooldown_sec", DEFAULT_COOLDOWN_SEC))
+    err = error_from_body(raw)
+    if err:
+        return err
+    if status in (429, 405):
+        return ThrottledError(retry_after=CONFIG.get("throttle_cooldown_sec", DEFAULT_COOLDOWN_SEC))
+    return UpstreamError(f"Gemini upstream returned HTTP {status}", status=502)
 
 
-def _extract_texts_from_line(line: str) -> list:
-    """Parse a single wrb.fr line and return list of text strings found."""
-    if '"wrb.fr"' not in line or len(line) < 200:
-        return []
+def _is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, ThrottledError):
+        return False
+    if isinstance(exc, UpstreamError) and exc.code in _NON_RETRYABLE:
+        return False
+    return True
+
+
+def _post_sync(url: str, body: bytes, headers: dict) -> str:
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = _urllib_opener()
     try:
-        arr = json.loads(line)
-        inner_str = arr[0][2]
-        if not inner_str or len(inner_str) < 50:
-            return []
-        inner = json.loads(inner_str)
-        if not (isinstance(inner, list) and len(inner) > 4 and inner[4]):
-            return []
-        texts = []
-        for part in inner[4]:
-            if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
-                for t in part[1]:
-                    if isinstance(t, str) and t:
-                        texts.append(t)
-        return texts
-    except (json.JSONDecodeError, IndexError, TypeError):
-        return []
+        with opener.open(req, timeout=CONFIG["request_timeout_sec"]) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        location = ""
+        if getattr(e, "headers", None) is not None:
+            location = e.headers.get("Location", "") or ""
+        raise _error_for_http(e.code, raw, location) from None
 
 
-def extract_response_text(raw: str) -> str:
-    """Parse full response to get final text."""
-    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
-    if bard_err:
-        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
-    last_text = ""
-    for line in raw.split("\n"):
-        for t in _extract_texts_from_line(line):
-            if len(t) > len(last_text):
-                last_text = t
-    return clean_text(last_text)
-
-
-def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
-    """Non-streaming generation with retry."""
+def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> Completion:
     body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields).encode()
     url = _get_url()
     headers = _build_headers()
-    ctx = _get_ssl_ctx()
-    proxy = CONFIG.get("proxy")
+    attempts = max(1, int(CONFIG.get("retry_attempts", 3)))
 
+    _check_cooldown()
     last_err = None
-    for attempt in range(CONFIG["retry_attempts"]):
+    for attempt in range(attempts):
         try:
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                    urllib.request.HTTPSHandler(context=ctx)
-                )
-                resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
-            else:
-                resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
-            raw = resp.read().decode("utf-8", errors="replace")
-            return extract_response_text(raw)
+            raw = _post_sync(url, body, headers)
+            return completion_from_parsed(parse_body(raw))
+        except ThrottledError as e:
+            _set_cooldown(e.retry_after)
+            raise
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+            if not _is_retryable(e):
+                raise
+        if attempt < attempts - 1:
+            log(f"Retry {attempt + 1}/{attempts}: {type(last_err).__name__}")
+            time.sleep(CONFIG["retry_delay_sec"])
     raise last_err
 
 
+def _consume_stream_line(line: str, emitted_clean: str, state_holder: dict):
+    parsed = parse_stream_line(line)
+    if parsed.served_model:
+        state_holder["served_model"] = parsed.served_model
+    if parsed.state is not None:
+        state_holder["state"] = parsed.state
+    if not parsed.raw_text:
+        return emitted_clean, None
+    cleaned = clean_text(parsed.raw_text, strip=False)
+    delta = None
+    if cleaned.startswith(emitted_clean):
+        delta = cleaned[len(emitted_clean):] or None
+        emitted_clean = cleaned
+    elif emitted_clean.startswith(cleaned):
+        pass
+    else:
+        delta = cleaned
+        emitted_clean = cleaned
+    return emitted_clean, delta
+
+
 def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None):
-    """Streaming generation via httpx with retry on connection failure."""
+    """Yield {"type": "delta"} events, ending with one {"type": "done"} event."""
     if not HAS_HTTPX:
-        text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        if text:
-            yield text
+        completion = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+        if completion.text:
+            yield {"type": "delta", "text": completion.text}
+        yield {
+            "type": "done",
+            "finish_reason": completion.finish_reason,
+            "served_model": completion.served_model,
+        }
         return
 
     body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
     url = _get_url()
     headers = _build_headers()
     client = _get_httpx_client()
+    attempts = max(1, int(CONFIG.get("retry_attempts", 3)))
 
+    _check_cooldown()
     last_err = None
-    emitted_raw_text = ""
-    for attempt in range(CONFIG["retry_attempts"]):
+    for attempt in range(attempts):
+        emitted_clean = ""
+        streamed = False
+        holder = {"state": None, "served_model": None}
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
-                resp.raise_for_status()
+                if resp.status_code != 200:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    raise _error_for_http(resp.status_code, raw, resp.headers.get("location", ""))
                 buf = ""
                 for chunk in resp.iter_text():
                     buf += chunk
-                    if "BardErrorInfo" in buf:
-                        bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
-                        if bard_err:
-                            raise RuntimeError(
-                                f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
-                            )
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
-                        for t in _extract_texts_from_line(line):
-                            if t == emitted_raw_text or emitted_raw_text.startswith(t):
-                                continue
-                            if not t.startswith(emitted_raw_text):
-                                raise RuntimeError("Gemini stream content changed during retry")
-                            delta = clean_text(t[len(emitted_raw_text):], strip=False)
-                            emitted_raw_text = t
-                            if delta:
-                                yield delta
+                        emitted_clean, delta = _consume_stream_line(line, emitted_clean, holder)
+                        if delta:
+                            streamed = True
+                            yield {"type": "delta", "text": delta}
+                if buf.strip():
+                    emitted_clean, delta = _consume_stream_line(buf, emitted_clean, holder)
+                    if delta:
+                        streamed = True
+                        yield {"type": "delta", "text": delta}
+            if not streamed:
+                raise UpstreamError(
+                    "Gemini upstream returned an empty response",
+                    status=502,
+                    code="empty_response",
+                )
+            yield {
+                "type": "done",
+                "finish_reason": "stop" if holder["state"] == FINAL_STATE else "length",
+                "served_model": holder["served_model"],
+            }
             return
+        except ThrottledError as e:
+            _set_cooldown(e.retry_after)
+            raise
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+            if streamed or not _is_retryable(e):
+                raise
+        if attempt < attempts - 1:
+            log(f"Stream retry {attempt + 1}/{attempts}: {type(last_err).__name__}")
+            time.sleep(CONFIG["retry_delay_sec"])
     raise last_err

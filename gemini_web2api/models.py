@@ -1,54 +1,66 @@
-"""Model definitions and mapping from Gemini frontend JS source."""
+"""Model definitions and request-mode mapping.
 
-# MODE_CATEGORY enum from 028-6eb337387583.js:
-#   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
+Anonymous Gemini web traffic is served by one backend model regardless of the
+mode requested (the response's ``inner[42]`` echoes "3.5 Flash-Lite" for every
+mode). The MODE_CATEGORY integers below only select request modes; they are
+not model choices. Only PUBLIC_MODELS is advertised to clients.
+"""
+
+PUBLIC_MODELS = {
+    "gemini-web": {
+        "mode": 1, "think": 4,
+        "desc": "Anonymous Gemini web chat (single backend model; see README)",
+    },
+}
 
 MODELS = {
+    "gemini-web": {
+        "mode": 1, "think": 4,
+        "desc": "Anonymous Gemini web chat (single backend model; see README)",
+    },
     "gemini-3.7-flash": {
         "mode": 1, "think": 4,
-        "desc": "Latest all-around model (Gemini 3.7 Flash)",
+        "desc": "Legacy alias for gemini-web",
     },
     "gemini-3.6-flash": {
         "mode": 1, "think": 4,
-        "desc": "All-around model (Gemini 3.6 Flash)",
+        "desc": "Legacy alias for gemini-web",
     },
     "gemini-3.5-flash": {
         "mode": 1, "think": 4,
-        "desc": "Alias for gemini-3.6-flash (backend upgraded)",
+        "desc": "Legacy alias for gemini-web",
     },
     "gemini-3.5-flash-thinking": {
         "mode": 2, "think": 0,
-        "desc": "Deep thinking mode, longest output (~20k chars)",
+        "desc": "Legacy alias (thinking mode; no reasoning trace is exposed)",
     },
     "gemini-3.1-pro": {
         "mode": 3, "think": 4,
-        "desc": "Pro model (requires cookie for real routing)",
+        "desc": "Legacy alias (Pro mode; anonymous callers are served the same backend model)",
     },
     "gemini-3.1-pro-enhanced": {
         "mode": 3, "think": 4, "extra": {31: 2, 80: 3},
-        "desc": "Pro with enhanced output (experimental)",
+        "desc": "Legacy alias (experimental; anonymous callers are served the same backend model)",
     },
     "gemini-auto": {
         "mode": 4, "think": 4,
-        "desc": "Auto model selection",
+        "desc": "Legacy alias for gemini-web",
     },
     "gemini-3.5-flash-thinking-lite": {
         "mode": 5, "think": 0,
-        "desc": "Dynamic thinking with adaptive depth",
+        "desc": "Legacy alias for gemini-web",
     },
     "gemini-flash-lite": {
         "mode": 6, "think": 4,
-        "desc": "Lightweight fast model",
+        "desc": "Legacy alias for gemini-web",
     },
 }
 
 
-def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
-    """Resolve model name to (name, mode_id, think_mode, error, extra_fields).
-
-    Unknown model names fall back to default rather than erroring,
-    since upstream clients may request arbitrary model identifiers.
-    """
+def resolve_model(model_name, default: str = "gemini-web"):
+    """Resolve a request model name to (name, mode_id, think_mode, error, extra_fields)."""
+    if not isinstance(model_name, str):
+        model_name = default
     think_override = None
     if "@think=" in model_name:
         model_name, think_str = model_name.rsplit("@think=", 1)
@@ -61,7 +73,7 @@ def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
         from .gemini import log
         log(f"Unknown model '{model_name}', falling back to '{default}'")
         model_name = default
-        cfg = MODELS[default]
+        cfg = MODELS.get(default, MODELS["gemini-web"])
     mode_id = cfg["mode"]
     think_mode = think_override if think_override is not None else cfg["think"]
     extra = cfg.get("extra")
