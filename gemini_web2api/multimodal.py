@@ -174,13 +174,27 @@ def is_forbidden_ip(address: str) -> bool:
 
 
 def is_allowed_image_url(url: str) -> bool:
-    parsed = urlparse(url)
+    """True when every address the host resolves to right now is public.
+
+    Known limitations (a deny-by-default guard, not a hard SSRF barrier):
+
+    * resolve-then-connect: the name is resolved here and resolved again by
+      ``opener.open``, so a DNS answer that changes between the two lookups
+      (DNS rebinding) can still reach a private address;
+    * when ``proxy`` is configured, the lookup below runs locally and says
+      nothing about what the proxy connects to.
+    """
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     host = parsed.hostname
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+        infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, ValueError):
         return False
     addresses = {info[4][0] for info in infos}
     if not addresses:
@@ -190,7 +204,11 @@ def is_allowed_image_url(url: str) -> bool:
 
 def fetch_image_bytes(url: str) -> bytes:
     """Fetch a remote image with SSRF guards: public IPs only, no redirects, capped size."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        log("Image fetch skipped for malformed URL")
+        return b""
     if parsed.scheme not in ("http", "https"):
         log(f"Image fetch skipped for unsupported URL scheme: {parsed.scheme or 'none'}")
         return b""

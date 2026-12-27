@@ -293,14 +293,15 @@ def parse_stream_line(line: str) -> ParsedResponse:
 
 
 def completion_from_parsed(parsed: ParsedResponse) -> Completion:
-    if not parsed.has_candidate or not parsed.raw_text.strip():
+    text = parsed.text if parsed.has_candidate else ""
+    if not text.strip():
         raise UpstreamError(
             "Gemini upstream returned an empty response",
             status=502,
             code="empty_response",
         )
     return Completion(
-        text=parsed.text,
+        text=text,
         finish_reason=parsed.finish_reason,
         served_model=parsed.served_model,
         state=parsed.state,

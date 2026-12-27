@@ -79,7 +79,7 @@ def test_every_non_public_route_requires_auth(api_server, path):
 def test_health_root_is_public(api_server):
     status, _, body = request(api_server, "GET", "/")
     assert status == 200
-    assert json.loads(body)["status"] == "ok"
+    assert json.loads(body) == {"status": "ok"}
 
 
 def test_bypass_path_with_valid_key_is_404_not_forwarded(api_server):
@@ -145,6 +145,22 @@ def test_sanitize_log_strips_newlines_and_keys():
     line = sanitize_log(f'GET /v1/models?key={KEY} HTTP/1.1\nForgebot "GET /admin" 200')
     assert KEY not in line
     assert "\n" not in line
+
+
+@pytest.mark.parametrize("param", ["%6bey", "%6Bey", "KE%79"])
+def test_percent_encoded_key_name_is_redacted(param):
+    line = sanitize_log(f"POST /v1/models?{param}={KEY}&x=1 HTTP/1.1")
+    assert KEY not in line
+    assert "[redacted]" in line
+    assert "x=1" in line
+
+
+def test_encoded_key_query_authenticates_and_is_redacted_from_logs(api_server, capsys):
+    CONFIG["log_requests"] = True
+    status, _, _ = request(api_server, "GET", f"/v1/models?%6bey={KEY}")
+    captured = capsys.readouterr()
+    assert status == 200
+    assert KEY not in captured.err
 
 
 # ─── CORS / body cap / error mapping ─────────────────────────────────────────
@@ -231,6 +247,11 @@ def test_unknown_model_alias_still_resolves_to_web():
     assert name == "gemini-3.6-flash"
 
 
+def test_default_model_is_the_advertised_model():
+    assert DEFAULT_CONFIG["default_model"] == "gemini-web"
+    assert DEFAULT_CONFIG["default_model"] in PUBLIC_MODELS
+
+
 # ─── Streaming finish / error contract ───────────────────────────────────────
 
 
@@ -268,16 +289,99 @@ def test_stream_midstream_error_emits_error_and_done(api_server):
     assert body.endswith("data: [DONE]\n\n")
 
 
-def test_stream_error_payload_from_generate_stream():
-    def failing_stream(*args, **kwargs):
-        raise UpstreamError("upstream connection dropped", 502, "upstream_error")
+def _stream_payload(text, state=2):
+    inner = [None, ["c_1", "r_1"], None, None,
+             [["rc_1", [text], None, None, None, None, None, None, [state], "en"]]]
+    inner += [None] * (43 - len(inner))
+    inner[42] = "3.5 Flash-Lite"
+    return json.dumps([["wrb.fr", None, json.dumps(inner)]])
+
+
+class _FakeStreamResponse:
+    status_code = 200
+    headers = {}
+
+    def __init__(self, lines, error=None):
+        self.lines = lines
+        self.error = error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_text(self):
+        for line in self.lines:
+            yield line + "\n"
+        if self.error:
+            raise self.error
+
+
+def _fake_client(lines, error=None):
+    calls = []
+
+    class _Client:
+        def stream(self, *args, **kwargs):
+            calls.append(kwargs)
+            return _FakeStreamResponse(lines, error)
+
+    return _Client(), calls
+
+
+def test_stream_error_payload_from_generate_stream(monkeypatch):
+    client, calls = _fake_client([")]}'"], error=ConnectionResetError("upstream connection dropped"))
+    monkeypatch.setattr(gemini, "HAS_HTTPX", True)
+    monkeypatch.setattr(gemini, "_get_httpx_client", lambda: client)
+    monkeypatch.setattr(gemini.time, "sleep", lambda *_: None)
+    CONFIG["retry_attempts"] = 2
+    with pytest.raises(ConnectionResetError):
+        list(gemini.generate_stream("hi", 1, 4))
+    assert len(calls) == 2
+
+
+def test_generate_stream_streams_deltas_from_production_parser(monkeypatch):
+    lines = [_stream_payload("Hel", state=1), _stream_payload("Hello", state=2)]
+    client, _ = _fake_client(lines)
+    monkeypatch.setattr(gemini, "HAS_HTTPX", True)
+    monkeypatch.setattr(gemini, "_get_httpx_client", lambda: client)
+    events = list(gemini.generate_stream("hi", 1, 4))
+    deltas = [e["text"] for e in events if e["type"] == "delta"]
+    assert "".join(deltas) == "Hello"
+    assert events[-1] == {"type": "done", "finish_reason": "stop", "served_model": "3.5 Flash-Lite"}
+
+
+def test_stream_initial_throttle_returns_429_with_retry_after(api_server):
+    def throttled(*args, **kwargs):
+        raise ThrottledError(retry_after=30)
         yield  # pragma: no cover
 
-    with mock.patch("gemini_web2api.gemini._get_httpx_client"), \
-         mock.patch("gemini_web2api.gemini.HAS_HTTPX", True), \
-         mock.patch("gemini_web2api.gemini._check_cooldown"):
-        with pytest.raises(UpstreamError):
-            list(failing_stream())
+    with mock.patch("gemini_web2api.server.generate_stream", side_effect=throttled):
+        status, headers, body = request(
+            api_server, "POST", "/v1/chat/completions",
+            {"model": "gemini-web", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    assert status == 429
+    assert headers.get("Retry-After") == "30"
+    assert headers.get("Content-Type") == "application/json"
+    assert json.loads(body)["error"]["code"] == "upstream_throttled"
+
+
+def test_google_stream_initial_throttle_returns_429_with_retry_after(api_server):
+    def throttled(*args, **kwargs):
+        raise ThrottledError(retry_after=45)
+        yield  # pragma: no cover
+
+    with mock.patch("gemini_web2api.server.generate_stream", side_effect=throttled):
+        status, headers, body = request(
+            api_server, "POST", "/v1beta/models/gemini-web:streamGenerateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    assert status == 429
+    assert headers.get("Retry-After") == "45"
+    assert json.loads(body)["error"]["code"] == "upstream_throttled"
 
 
 # ─── SSRF guard ──────────────────────────────────────────────────────────────
@@ -323,6 +427,31 @@ def test_loopback_image_url_is_blocked_without_connecting():
 
 def test_non_http_scheme_is_blocked():
     assert multimodal.fetch_image_bytes("file:///etc/passwd") == b""
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com:bad/image.png",
+    "http://example.com:99999/image.png",
+    "http://[::1/image.png",
+])
+def test_image_url_with_unparseable_port_or_host_is_rejected(url):
+    assert multimodal.is_allowed_image_url(url) is False
+    assert multimodal.fetch_image_bytes(url) == b""
+
+
+def test_invalid_image_port_is_an_image_fetch_error_not_a_500(api_server):
+    with mock.patch("gemini_web2api.server.generate") as generate:
+        status, _, body = request(
+            api_server, "POST", "/v1/chat/completions",
+            {"model": "gemini-web", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "https://example.com:bad/image.png"}},
+            ]}]},
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    assert status == 502
+    assert json.loads(body)["error"]["code"] == "image_fetch_failed"
+    generate.assert_not_called()
 
 
 def test_redirect_handler_refuses_redirect():
@@ -408,6 +537,50 @@ def test_json_fence_tool_call_is_recognised():
     clean, calls = tools.parse_tool_calls(text)
     assert calls and calls[0]["function"]["name"] == "get_weather"
     assert clean == ""
+
+
+def test_json_fence_with_undeclared_name_stays_in_content():
+    text = 'Sure:\n```json\n{"name": "example", "arguments": {}}\n```'
+    clean, calls = tools.parse_tool_calls(text, {"lookup"})
+    assert calls == []
+    assert clean == text
+
+
+def test_json_fence_with_declared_name_is_a_call():
+    text = '```json\n{"name": "lookup", "arguments": {"q": 1}}\n```'
+    clean, calls = tools.parse_tool_calls(text, {"lookup"})
+    assert [c["function"]["name"] for c in calls] == ["lookup"]
+    assert clean == ""
+
+
+def test_google_json_fence_with_undeclared_name_stays_in_content():
+    text = '```json\n{"name": "example", "args": {}}\n```'
+    clean, calls = tools.parse_google_function_calls(text, {"lookup"})
+    assert calls == []
+    assert clean == text
+
+
+def test_google_json_fence_with_declared_name_is_a_call():
+    text = '```json\n{"name": "lookup", "args": {"q": 1}}\n```'
+    clean, calls = tools.parse_google_function_calls(text, {"lookup"})
+    assert [c["name"] for c in calls] == ["lookup"]
+    assert clean == ""
+
+
+def test_chat_handler_keeps_undeclared_json_fence_as_answer_text(api_server):
+    answer = '{"name": "example", "arguments": {}}'
+    upstream = f"```json\n{answer}\n```"
+    tools_declared = [{"type": "function", "function": {"name": "lookup", "description": "d", "parameters": {}}}]
+    with mock.patch("gemini_web2api.server.generate", return_value=upstream):
+        status, _, body = request(
+            api_server, "POST", "/v1/chat/completions",
+            {"model": "gemini-web", "messages": [{"role": "user", "content": "json?"}], "tools": tools_declared},
+            headers={"Authorization": f"Bearer {KEY}"},
+        )
+    assert status == 200
+    message = json.loads(body)["choices"][0]["message"]
+    assert message.get("tool_calls") is None
+    assert answer in message["content"]
 
 
 def test_malformed_tool_block_is_kept_in_content():

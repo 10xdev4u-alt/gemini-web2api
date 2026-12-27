@@ -36,12 +36,19 @@ _cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
 _httpx_client = None
 _cooldown_until = 0.0
 
-_KEY_QUERY_RE = re.compile(r'(?i)([?&]key=)[^&\s"]+')
-_NON_RETRYABLE = {"upstream_rejected", "bard_error_info", "empty_response"}
+_QUERY_PAIR_RE = re.compile(r'([?&])([^=&\s"#]+)=([^&\s"#]*)')
+_NON_RETRYABLE = {"upstream_rejected", "bard_error_info", "empty_response", "upstream_rewrite"}
+
+
+def _redact_query_pair(match) -> str:
+    name = urllib.parse.unquote(match.group(2))
+    if name.lower() != "key":
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}=[redacted]"
 
 
 def sanitize_log(msg: str) -> str:
-    text = _KEY_QUERY_RE.sub(r"\1[redacted]", str(msg))
+    text = _QUERY_PAIR_RE.sub(_redact_query_pair, str(msg))
     text = text.replace("\r", " ").replace("\n", " ")
     return text
 
@@ -283,16 +290,15 @@ def _consume_stream_line(line: str, emitted_clean: str, state_holder: dict):
     if not parsed.raw_text:
         return emitted_clean, None
     cleaned = clean_text(parsed.raw_text, strip=False)
-    delta = None
     if cleaned.startswith(emitted_clean):
-        delta = cleaned[len(emitted_clean):] or None
-        emitted_clean = cleaned
-    elif emitted_clean.startswith(cleaned):
-        pass
-    else:
-        delta = cleaned
-        emitted_clean = cleaned
-    return emitted_clean, delta
+        return cleaned, cleaned[len(emitted_clean):] or None
+    if emitted_clean.startswith(cleaned):
+        return emitted_clean, None
+    raise UpstreamError(
+        "Gemini upstream rewrote its answer mid-stream; text already sent cannot be retracted",
+        status=502,
+        code="upstream_rewrite",
+    )
 
 
 def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None):

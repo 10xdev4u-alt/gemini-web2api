@@ -13,7 +13,7 @@
 
 [English](README.md)
 
-将 Google Gemini 网页端转换为 OpenAI 兼容 API. 零成本, 跨平台, 单文件.
+将 Google Gemini 网页端转换为 OpenAI 兼容 API. 零成本, 跨平台, 模块化 Python 包 (入口 `python -m gemini_web2api`; 旧单文件 `gemini_web2api.py` 在本分支已删除).
 
 ## 特性
 
@@ -32,7 +32,7 @@
 
 ```bash
 pip install httpx
-python gemini_web2api.py
+python -m gemini_web2api
 ```
 
 服务启动在 `http://localhost:8081/v1`.
@@ -108,7 +108,7 @@ gemini-3.5-flash-thinking@think=4   # 最浅
 匿名访问对所有模型有效, 但 `gemini-3.1-pro` 在无认证时会路由到 Flash. 要获得真正的 Pro 路由, 需要 **Gemini Advanced (付费订阅)** 账号的 cookie:
 
 ```bash
-python gemini_web2api.py --cookie-file cookie.txt
+python -m gemini_web2api --cookie-file cookie.txt
 ```
 
 ### 如何获取 Cookie
@@ -183,28 +183,26 @@ Pro 路由需要 **Gemini Advanced** (付费订阅). 免费 Google 账号的 coo
 
 ## Docker 部署
 
+镜像以非 root (UID 10001) 运行, **不内置 config 或 API key**, 挂载的配置必须满足两个容器专属条件
+(详见英文 README 的 "Docker caveat"):
+
+- `"host": "0.0.0.0"` — 容器内的 `127.0.0.1` 是容器自身回环, 宿主映射端口无法访问它; 同时 `api_keys` 必须非空 (否则拒绝启动).
+- 宿主 `config.json` 必须对 UID 10001 可读 (例如 `sudo chown 10001:10001 config.json && chmod 600 config.json`), 否则启动报权限错误.
+
 ```bash
-cp config.example.json config.json
+python -c 'import json, secrets; c = json.load(open("config.example.json")); c.update(host="0.0.0.0", api_keys=[secrets.token_urlsafe(32)]); json.dump(c, open("config.json", "w"), indent=2)'
+sudo chown 10001:10001 config.json && chmod 600 config.json
 docker build -t gemini-web2api .
-docker run -d --name gemini-web2api -p 8081:8081 -v ./config.json:/app/config.json gemini-web2api
+docker run -d --name gemini-web2api -p 127.0.0.1:8081:8081 -v ./config.json:/app/config.json:ro gemini-web2api
 ```
 
-或使用 Docker Compose:
+或使用 Docker Compose (`docker-compose.local.yml` 已将端口绑定在宿主 `127.0.0.1:8081:8081`):
 
 ```bash
-cp config.example.json config.json
-docker compose up -d
+docker compose -f docker-compose.local.yml up -d --build
 ```
 
-如需挂载 Cookie 文件:
-
-```bash
-docker run -d --name gemini-web2api -p 8081:8081 -v ./config.json:/app/config.json -v ./cookie.txt:/app/cookie.txt gemini-web2api
-```
-
-此时 `config.json` 中设置 `"cookie_file": "/app/cookie.txt"`.
-
-> **注意**: 如果 Docker 默认 bridge 网络下出现空回复 (`content: null`), 请切换到 host 网络: `docker run --network host ...` 或在 compose 文件中添加 `network_mode: host`. 这是 Gemini 上游拒绝来自 Docker NAT IP 段的请求导致的.
+如需挂载 Cookie 文件, 额外加 `-v ./cookie.txt:/app/cookie.txt:ro`, 并在 `config.json` 中设置 `"cookie_file": "/app/cookie.txt"`.
 
 ## 代理配置
 
@@ -212,7 +210,7 @@ docker run -d --name gemini-web2api -p 8081:8081 -v ./config.json:/app/config.js
 
 **方式 1: 命令行参数**
 ```bash
-python gemini_web2api.py --proxy http://127.0.0.1:7890
+python -m gemini_web2api --proxy http://127.0.0.1:7890
 ```
 
 **方式 2: config.json**
@@ -223,7 +221,7 @@ python gemini_web2api.py --proxy http://127.0.0.1:7890
 **方式 3: 环境变量** (自动检测)
 ```bash
 set HTTPS_PROXY=http://127.0.0.1:7890
-python gemini_web2api.py
+python -m gemini_web2api
 ```
 
 支持 Clash, V2Ray, Shadowsocks 等任何 HTTP 代理.

@@ -29,7 +29,9 @@ endpoint actually does.
 - **Real streaming relay.** Google holds the whole answer for 3–45 s and then
   emits cumulative snapshots roughly every 80 ms. The proxy genuinely relays
   those as SSE deltas, but **time-to-first-token is about the same as total
-  latency**, so "streaming" feels like a burst, not a typewriter.
+  latency**, so "streaming" feels like a burst, not a typewriter. The SSE
+  response starts when the first snapshot arrives, so an upstream throttle
+  known up front is still returned as HTTP 429 rather than inside a 200 stream.
 - **Throttle handling.** Google's abuse gate (HTTP 405 / `er[9]=9`, or a 302 to
   `/sorry/index`) is surfaced as **HTTP 429 with `Retry-After`**, and the proxy
   backs off for `throttle_cooldown_sec` (420 s default) instead of retrying
@@ -78,24 +80,42 @@ Defaults are chosen so an accidentally exposed instance fails closed:
 | `throttle_cooldown_sec` | 420 | Back-off after an upstream throttle. |
 | `request_timeout_sec` | 180 | Upstream socket timeout; client sockets also have a 60 s handler timeout. |
 
+The 60 s handler value (`GeminiHandler.timeout`) is a **per-socket-operation
+timeout, not a request deadline**: a response that keeps writing data can stay
+open past 60 s, and a single request can spend `request_timeout_sec` on the
+upstream call alone (times `retry_attempts` on retryable failures). Nothing in
+the server aborts a request after a fixed wall-clock budget.
+
 Hardening in this fork:
 
 - **Auth on every non-public route**, checked before routing, regardless of
-  path prefix. Only `GET /` and `OPTIONS` are public. `POST /x:generateContent`
-  returns `401` without a key (was a full auth bypass) and `404` with one.
+  path prefix. Only `GET /` and `OPTIONS` are public. `GET /` is a bare
+  liveness probe answering `{"status": "ok"}` — no version, no model list.
+  `POST /x:generateContent` returns `401` without a key (was a full auth
+  bypass) and `404` with one.
 - **Constant-time key comparison** (`hmac.compare_digest`) across
   `Authorization: Bearer`, `x-api-key`, `x-goog-api-key` and `?key=`.
 - **`?key=` no longer breaks routing** (`?key=…` is stripped before matching);
-  keys in query strings are **redacted from logs**.
+  keys in query strings are **redacted from logs**, including percent-encoded
+  parameter names such as `?%6bey=…`.
 - **SSRF guard on `image_url` fetches**: http/https only, resolved address must
   be public (loopback/private/link-local/reserved/multicast blocked), redirects
-  are **not** followed, and the response body is size-capped.
+  are **not** followed, and the response body is size-capped. Limitation: the
+  check resolves the host and `urllib` resolves it again when connecting, so a
+  DNS answer that changes between the two lookups (DNS rebinding) can still
+  reach a private address; with a `proxy` set, the local lookup also does not
+  constrain what the proxy connects to. Treat it as deny-by-default against
+  honest DNS, not a hard boundary.
 - **No exception text echoed to clients**; log lines are single-line and
   sanitized.
 - **Real error mapping**: `er` envelopes are parsed (`er[5]` status, `er[9]`
   class), throttle → 429, malformed/rejected payloads → typed 502.
 - **Streaming errors are explicit**: a mid-stream failure emits an SSE error
-  event followed by `data: [DONE]` instead of a silently truncated 200.
+  event followed by `data: [DONE]` instead of a silently truncated 200. A
+  snapshot that rewrites already-sent text (not a prefix extension) is reported
+  as `upstream_rewrite` rather than concatenated onto the answer. Throttling
+  known before the first byte is returned as HTTP 429 with `Retry-After`, not
+  as an error inside a 200 SSE stream.
 
 ## Run locally
 
@@ -129,9 +149,38 @@ curl http://127.0.0.1:8081/v1/models \
 The image runs as an unprivileged user (`USER 10001`) and **does not bake a
 config or an API key**. You must mount your own config and give it loopback
 exposure (the example `docker-compose.local.yml` binds `127.0.0.1:8081:8081`
-and mounts `./config.json` read-only). An empty `api_keys` with a non-loopback
-`host` refuses to start. `.dockerignore` excludes `gemini-auth.json`, cookie
-files and `config.json`.
+and mounts `./config.json` read-only). `.dockerignore` excludes
+`gemini-auth.json`, cookie files and `config.json`.
+
+Two container-specific settings are required, and `config.example.json` is
+deliberately **not** ready for Docker as-is:
+
+1. **Listener.** `host` must be `0.0.0.0` inside the container. `127.0.0.1` in a
+   container is the container's own loopback, so the published port forwards to
+   the container interface and cannot reach it (the request is reset). Keep the
+   *published* port on host loopback — `127.0.0.1:8081:8081` — so only your
+   machine can connect.
+2. **API keys.** Setting `host` to `0.0.0.0` also needs a non-empty `api_keys`;
+   the server refuses to start otherwise.
+
+```bash
+# config.json for Docker (host loopback is not reachable through a published port)
+python - <<'EOF'
+import json, secrets
+cfg = json.load(open("config.example.json"))
+cfg.update({"host": "0.0.0.0", "api_keys": [secrets.token_urlsafe(32)]})
+json.dump(cfg, open("config.json", "w"), indent=2)
+EOF
+sudo chown 10001:10001 config.json && chmod 600 config.json   # readable by the container UID
+docker compose -f docker-compose.local.yml up --build
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8081/v1/models
+```
+
+**Mount permissions.** The build-time `chown` cannot touch a file you mount
+later. A host `config.json` owned by your UID with mode `0600` is unreadable by
+UID 10001, and startup fails with a permission error. Either
+`sudo chown 10001:10001 config.json` (keeps it private to that UID) or
+`sudo setfacl -m u:10001:r config.json`; do not make the file world-readable.
 
 ## Cloudflare Worker (unmaintained contrib port)
 
