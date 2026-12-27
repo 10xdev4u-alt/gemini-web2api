@@ -155,6 +155,15 @@ def test_percent_encoded_key_name_is_redacted(param):
     assert "x=1" in line
 
 
+def test_sanitize_log_stays_linear_on_question_mark_flood():
+    import time as _time
+
+    flood = "/?" + "?" * 16384
+    started = _time.perf_counter()
+    sanitize_log(flood)
+    assert _time.perf_counter() - started < 1.0
+
+
 def test_encoded_key_query_authenticates_and_is_redacted_from_logs(api_server, capsys):
     CONFIG["log_requests"] = True
     status, _, _ = request(api_server, "GET", f"/v1/models?%6bey={KEY}")
@@ -551,6 +560,17 @@ def test_json_fence_with_declared_name_is_a_call():
     clean, calls = tools.parse_tool_calls(text, {"lookup"})
     assert [c["function"]["name"] for c in calls] == ["lookup"]
     assert clean == ""
+
+
+@pytest.mark.parametrize("name_json", ['["example"]', '{"a": 1}'])
+def test_non_string_json_name_stays_in_content(name_json):
+    text = '```json\n{"name": %s, "arguments": {}}\n```' % name_json
+    clean, calls = tools.parse_tool_calls(text, {"lookup"})
+    assert calls == []
+    assert clean == text
+    clean, calls = tools.parse_google_function_calls(text, {"lookup"})
+    assert calls == []
+    assert clean == text
 
 
 def test_google_json_fence_with_undeclared_name_stays_in_content():

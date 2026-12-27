@@ -187,13 +187,16 @@ Pro 路由需要 **Gemini Advanced** (付费订阅). 免费 Google 账号的 coo
 (详见英文 README 的 "Docker caveat"):
 
 - `"host": "0.0.0.0"` — 容器内的 `127.0.0.1` 是容器自身回环, 宿主映射端口无法访问它; 同时 `api_keys` 必须非空 (否则拒绝启动).
-- 宿主 `config.json` 必须对 UID 10001 可读 (例如 `sudo chown 10001:10001 config.json && chmod 600 config.json`), 否则启动报权限错误.
+- 宿主 `config.json` 必须对 UID 10001 可读 (先 `chmod 600`, 再 `sudo chown 10001:10001`), 否则启动报权限错误.
 
 ```bash
-python -c 'import json, secrets; c = json.load(open("config.example.json")); c.update(host="0.0.0.0", api_keys=[secrets.token_urlsafe(32)]); json.dump(c, open("config.json", "w"), indent=2)'
-sudo chown 10001:10001 config.json && chmod 600 config.json
+umask 077   # 含密钥的配置文件从一开始就仅本人可读
+KEY=$(python -c 'import json, secrets; k = secrets.token_urlsafe(32); c = json.load(open("config.example.json")); c.update(host="0.0.0.0", api_keys=[k]); json.dump(c, open("config.json", "w"), indent=2); print(k)')
+chmod 600 config.json
+sudo chown 10001:10001 config.json   # 让容器 UID 10001 可读, 同时不对外暴露密钥
 docker build -t gemini-web2api .
 docker run -d --name gemini-web2api -p 127.0.0.1:8081:8081 -v ./config.json:/app/config.json:ro gemini-web2api
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8081/v1/models
 ```
 
 或使用 Docker Compose (`docker-compose.local.yml` 已将端口绑定在宿主 `127.0.0.1:8081:8081`):
