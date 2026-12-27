@@ -36,7 +36,7 @@ _cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
 _httpx_client = None
 _cooldown_until = 0.0
 
-_QUERY_PAIR_RE = re.compile(r'([?&])([^=&\s"#]+)=([^&\s"#]*)')
+_QUERY_PAIR_RE = re.compile(r'([?&])([^?=&\s"#]+)=([^?&\s"#]*)')
 _NON_RETRYABLE = {"upstream_rejected", "bard_error_info", "empty_response", "upstream_rewrite"}
 
 

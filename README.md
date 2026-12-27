@@ -165,13 +165,10 @@ deliberately **not** ready for Docker as-is:
 
 ```bash
 # config.json for Docker (host loopback is not reachable through a published port)
-python - <<'EOF'
-import json, secrets
-cfg = json.load(open("config.example.json"))
-cfg.update({"host": "0.0.0.0", "api_keys": [secrets.token_urlsafe(32)]})
-json.dump(cfg, open("config.json", "w"), indent=2)
-EOF
-sudo chown 10001:10001 config.json && chmod 600 config.json   # readable by the container UID
+umask 077   # create the key-bearing file private from the start
+KEY=$(python -c 'import json, secrets; k = secrets.token_urlsafe(32); c = json.load(open("config.example.json")); c.update(host="0.0.0.0", api_keys=[k]); json.dump(c, open("config.json", "w"), indent=2); print(k)')
+chmod 600 config.json
+sudo chown 10001:10001 config.json   # readable by the container UID; keeps the key private
 docker compose -f docker-compose.local.yml up --build
 curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8081/v1/models
 ```

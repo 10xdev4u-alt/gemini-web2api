@@ -221,8 +221,9 @@ def parse_tool_calls(text: str, declared_names=None) -> tuple:
             continue
         if fence == "json" and "arguments" not in data and "args" not in data:
             continue
-        if fence == "json" and declared is not None and data["name"] not in declared:
-            continue
+        if fence == "json" and declared is not None:
+            if not isinstance(data["name"], str) or data["name"] not in declared:
+                continue
         tool_calls.append({
             "id": f"call_{uuid.uuid4().hex[:8]}",
             "type": "function",
@@ -375,8 +376,9 @@ def parse_google_function_calls(text: str, declared_names=None) -> tuple:
             continue
         if "args" not in data and "arguments" not in data:
             continue
-        if fence == "json" and declared is not None and data["name"] not in declared:
-            continue
+        if fence == "json" and declared is not None:
+            if not isinstance(data["name"], str) or data["name"] not in declared:
+                continue
         function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments"))})
         spans.append((match.start(), match.end()))
     bare_pattern = re.compile(r'(?:^|\n)function_call\s*\n(\{[^\n]*\})')
@@ -411,7 +413,7 @@ def parse_google_function_calls(text: str, declared_names=None) -> tuple:
         except json.JSONDecodeError:
             data = None
         if isinstance(data, dict) and data.get("name") and ("args" in data or "arguments" in data):
-            if declared is None or data["name"] in declared:
+            if declared is None or (isinstance(data["name"], str) and data["name"] in declared):
                 function_calls.append({"name": data["name"], "args": data.get("args", data.get("arguments", {}))})
                 clean = ""
     return clean, function_calls
