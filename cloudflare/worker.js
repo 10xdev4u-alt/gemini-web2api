@@ -2568,9 +2568,12 @@ export default {
     // ================================================================
     // 第四步：API 密钥验证
     // ================================================================
-    // 仅对 /v1 路径的请求进行密钥验证
+    // /v1、/v1beta 以及 Google 原生 :generateContent / :streamGenerateContent 路径都需要密钥验证
     // /health 等公共端点不需要验证
-    if (path.indexOf('/v1') === 0 && !checkApiKey(request, config)) {
+    var needsAuth = path.indexOf('/v1') === 0 ||
+      path.indexOf(':generateContent') !== -1 ||
+      path.indexOf(':streamGenerateContent') !== -1;
+    if (needsAuth && !checkApiKey(request, config)) {
       return sendJSON({
         error: { message: 'invalid api key' },
       }, 401);  // HTTP 401 Unauthorized

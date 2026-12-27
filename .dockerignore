@@ -7,3 +7,4 @@ config.json
 cookie.txt
 cookie.json
 .env
+gemini-auth.json

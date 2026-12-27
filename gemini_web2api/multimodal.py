@@ -1,6 +1,9 @@
 """Multimodal: Scotty resumable upload for Gemini image input."""
 import json
 import base64
+import ipaddress
+import socket
+import urllib.error
 import urllib.request
 import urllib.parse
 import time
@@ -152,24 +155,81 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
     return file_ref
 
 
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects are not followed", headers, fp)
+
+
+def is_forbidden_ip(address: str) -> bool:
+    """True for loopback/private/link-local/reserved/multicast destinations."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def is_allowed_image_url(url: str) -> bool:
+    """True when every address the host resolves to now is public."""
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return False
+    addresses = {info[4][0] for info in infos}
+    if not addresses:
+        return False
+    return not any(is_forbidden_ip(addr) for addr in addresses)
+
+
 def fetch_image_bytes(url: str) -> bytes:
-    """Fetch image from URL."""
-    parsed = urlparse(url)
+    """Fetch image from URL (public hosts only, no redirects, capped size)."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        log("Image fetch skipped for malformed URL")
+        return b""
     if parsed.scheme not in ("http", "https"):
         log(f"Image fetch skipped for unsupported URL scheme: {parsed.scheme or 'none'}")
         return b""
+    if not is_allowed_image_url(url):
+        log("Image fetch blocked: destination is not a public http(s) address")
+        return b""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        handlers = [_NoRedirectHandler(), urllib.request.HTTPSHandler(context=_get_ssl_ctx())]
         proxy = CONFIG.get("proxy")
         if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=30)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=30)
-        return resp.read()
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        resp = opener.open(req, timeout=30)
+        data = resp.read(_MAX_IMAGE_BYTES + 1)
+        if len(data) > _MAX_IMAGE_BYTES:
+            log("Image fetch blocked: response exceeds size cap")
+            return b""
+        return data
+    except urllib.error.HTTPError as e:
+        log(f"Image fetch failed with HTTP {e.code}")
+        return b""
     except Exception as e:
         log(f"Image fetch failed: {e}")
         return b""

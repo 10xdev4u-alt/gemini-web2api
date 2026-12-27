@@ -3,11 +3,13 @@ import base64
 import json
 import threading
 import unittest
+import urllib.error
 from unittest import mock
 from urllib.parse import parse_qs
 
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.gemini import _build_payload
+from gemini_web2api.multimodal import _NoRedirectHandler, fetch_image_bytes
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
 
@@ -439,6 +441,116 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+
+class AuthGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadedServer(("127.0.0.1", 0), GeminiHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+        CONFIG["api_keys"] = ["sk-test"]
+        CONFIG["log_requests"] = False
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+
+    def post_json(self, path, payload, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            path,
+            body=json.dumps(payload),
+            headers={"Content-Type": "application/json", **(headers or {})},
+        )
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+        return response.status, body
+
+    @mock.patch("gemini_web2api.server.generate", return_value="should not run")
+    def test_google_native_route_requires_key_without_v1_prefix(self, generate):
+        status, _ = self.post_json(
+            "/x:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+
+        self.assertEqual(status, 401)
+        generate.assert_not_called()
+
+    @mock.patch("gemini_web2api.server.generate_stream")
+    def test_google_native_stream_requires_key_without_v1_prefix(self, generate_stream):
+        status, _ = self.post_json(
+            "/x:streamGenerateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+
+        self.assertEqual(status, 401)
+        generate_stream.assert_not_called()
+
+    @mock.patch("gemini_web2api.server.generate", return_value="hello")
+    def test_google_native_route_accepts_valid_key(self, _generate):
+        status, body = self.post_json(
+            "/v1beta/models/gemini-3.6-flash:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            headers={"x-goog-api-key": "sk-test"},
+        )
+
+        self.assertEqual(status, 200)
+        self.assertIn("hello", body)
+
+
+class ImageFetchGuardTests(unittest.TestCase):
+    def test_private_addresses_never_open_connection(self):
+        for url in (
+            "http://127.0.0.1:8081/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/a.png",
+        ):
+            with mock.patch("gemini_web2api.multimodal.urllib.request.build_opener") as build_opener:
+                self.assertEqual(fetch_image_bytes(url), b"")
+                build_opener.assert_not_called()
+
+    def test_hostname_resolving_to_private_address_is_blocked(self):
+        private = (2, 1, 6, "", ("10.0.0.5", 80))
+        with mock.patch("gemini_web2api.multimodal.socket.getaddrinfo", return_value=[private]), \
+                mock.patch("gemini_web2api.multimodal.urllib.request.build_opener") as build_opener:
+            self.assertEqual(fetch_image_bytes("http://internal.example/a.png"), b"")
+            build_opener.assert_not_called()
+
+    def test_redirect_handler_refuses_redirects(self):
+        handler = _NoRedirectHandler()
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            handler.redirect_request(
+                mock.Mock(full_url="https://example.com/a.png"),
+                None,
+                302,
+                "Found",
+                {},
+                "http://127.0.0.1/",
+            )
+        caught.exception.close()
+
+    def test_response_size_is_capped(self):
+        fake_resp = mock.Mock()
+        fake_resp.read.return_value = b"x" * (5 * 1024 * 1024 + 1)
+        opener = mock.Mock()
+        opener.open.return_value = fake_resp
+        public = (2, 1, 6, "", ("93.184.216.34", 443))
+        with mock.patch("gemini_web2api.multimodal.socket.getaddrinfo", return_value=[public]), \
+                mock.patch("gemini_web2api.multimodal.urllib.request.build_opener", return_value=opener):
+            self.assertEqual(fetch_image_bytes("https://example.com/a.png"), b"")
 
 
 if __name__ == "__main__":
