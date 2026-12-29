@@ -76,10 +76,11 @@ the endpoint. Positions written by `_build_payload`:
 | `[68]` | `1` | constant |
 | `[79]` | `mode_id` integer | **the only model-routing field** (`MODE_CATEGORY` 1–6) |
 
-Only `inner[79]` and `inner[17]` vary per model alias (`models.py`). Served
-model is not routed by them: the response's `inner[42]` reports the single
-anonymous backend model (`3.5 Flash-Lite` in every capture). The other 80
-positions stay `null`. The skeleton tolerates junk values (e.g. `inner[79]=99`
+Only `inner[79]` and `inner[17]` vary across the standard aliases, and
+`gemini-3.1-pro-enhanced` additionally sets `inner[31]` and `inner[80]`
+(`models.py`). Served model is not routed by them: the response's `inner[42]`
+reports the single anonymous backend model (`3.5 Flash-Lite` in every
+capture). The remaining positions stay `null`. The skeleton tolerates junk values (e.g. `inner[79]=99`
 returned 200 in the audit); the "unknown constant" rows are copied from the
 frontend bundle and have not been ablated field by field.
 
@@ -168,10 +169,13 @@ Mapping:
 
 | upstream signal | proxy error |
 |---|---|
-| `er[9] == 9`, or `er[5]` ∈ {405, 429}, or HTTP 405/429, or HTTP 3xx redirect | `ThrottledError` → HTTP 429 `upstream_throttled` with `Retry-After`, and a process-wide cooldown (`throttle_cooldown_sec`, default 420 s) |
-| another `er` envelope | `UpstreamError` → HTTP 502 `upstream_rejected` |
+| Structured `er` envelope with `er[9] == 9` or `er[5]` ∈ {405, 429} | `ThrottledError` with fixed `retry_after` 420 s → HTTP 429 `upstream_throttled` with `Retry-After`, and a process-wide cooldown (`throttle_cooldown_sec` does not apply to this path) |
+| HTTP 3xx redirect, or HTTP 405/429 with no `er`/`e` envelope | `ThrottledError` with `retry_after` = `throttle_cooldown_sec` (default 420 s) → HTTP 429 `upstream_throttled` with `Retry-After`, and a process-wide cooldown |
+| another `er` envelope | `UpstreamError` → HTTP 502 `upstream_rejected`. Structured errors take precedence over the HTTP status: HTTP 405 with `er[5]=400`, `er[9]=3` is rejected, not throttled |
 | `BardErrorInfo [<n>]` text with no candidate | `UpstreamError` → HTTP 502 `bard_error_info` |
-| HTTP transport error / malformed body | retried (`retry_attempts`), then typed 502 |
+| any other non-200 HTTP status | `UpstreamError` → HTTP 502 `upstream_error` |
+| response with no candidate or empty text, or a mid-stream text rewrite | `UpstreamError` → HTTP 502 with `empty_response` / `upstream_rewrite`; not retried |
+| transport exception (network, TLS, timeout) | retried up to `retry_attempts`; if it still fails the untyped exception reaches the handler, which returns HTTP 500 `internal_error` |
 
 The trailing `["e", 10, …]` envelope that appears in normal streams is not an
 error (see the assertion in `test_wire_golden.py`). A safety refusal is **not**

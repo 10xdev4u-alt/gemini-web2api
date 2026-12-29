@@ -84,7 +84,12 @@ The other routes share the same core:
   `default_model` for unknown names (a bad `@think=` value is a 400).
 - **SSRF guard**: `multimodal.fetch_image_bytes` accepts only public http(s)
   addresses, rejects loopback/private/reserved targets, does not follow
-  redirects and caps response size.
+  redirects and caps response size. Limits worth knowing: the guard resolves
+  the host before `opener.open` resolves it again, so a DNS answer that changes
+  between the two lookups (DNS rebinding) can still reach a private address;
+  with a `proxy` configured, the local lookup does not constrain what the
+  proxy connects to. It is deny-by-default against honest DNS, not a hard
+  security boundary.
 - **Error surface**: `/v1` routes return JSON error bodies with no exception
   text; `GET /` is a bare liveness probe; logs redact `?key=` and collapse
   newlines.

@@ -23,9 +23,11 @@ def restore_config():
     CONFIG.update(original)
 
 
-def test_doctor_cli_reports_config_and_fixtures():
+def test_doctor_cli_reports_config_and_fixtures(tmp_path):
+    config_file = tmp_path / "config.json"
+    config_file.write_text("{}")
     result = subprocess.run(
-        [sys.executable, "-m", "gemini_web2api", "--doctor"],
+        [sys.executable, "-m", "gemini_web2api", "--doctor", "--config", str(config_file)],
         cwd=REPO,
         capture_output=True,
         text=True,
@@ -69,6 +71,14 @@ def test_doctor_warns_on_published_example_key(capsys):
     CONFIG["api_keys"] = ["sk-gemini"]
     assert cli.run_doctor(fixtures_dir=FIXTURES) == 0
     assert "published example key" in capsys.readouterr().out
+
+
+def test_doctor_redacts_proxy_credentials(capsys):
+    CONFIG["proxy"] = "http://user:secret@proxy:7890"
+    assert cli.run_doctor(fixtures_dir=FIXTURES) == 0
+    out = capsys.readouterr().out
+    assert "http://[redacted]@proxy:7890" in out
+    assert "secret" not in out
 
 
 def test_doctor_reports_missing_fixtures(tmp_path, capsys):

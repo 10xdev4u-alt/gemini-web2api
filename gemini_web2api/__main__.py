@@ -1,6 +1,7 @@
 """Entry point: python -m gemini_web2api"""
 import argparse
 import os
+import urllib.parse
 from pathlib import Path
 
 from . import __version__
@@ -17,6 +18,23 @@ FIXTURE_NAMES = (
     "think.bin",
     "blocked.txt",
 )
+
+
+def redact_proxy(proxy):
+    """Drop credentials from a proxy URL, keeping scheme, host and port."""
+    if not proxy:
+        return "system env"
+    try:
+        parts = urllib.parse.urlsplit(proxy)
+        if parts.username or parts.password:
+            host = parts.hostname or ""
+            if parts.port:
+                host = f"{host}:{parts.port}"
+            netloc = f"[redacted]@{host}"
+            return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "[redacted]"
+    return proxy
 
 
 def find_fixtures_dir():
@@ -66,7 +84,7 @@ def run_doctor(config_path=None, fixtures_dir=None):
     if not keys and not loopback:
         print("  warning:       no api_keys on a non-loopback host; the server will refuse to start")
     print(f"  cookie_file:   {CONFIG.get('cookie_file') or 'none (anonymous)'}")
-    print(f"  proxy:         {CONFIG.get('proxy') or 'system env'}")
+    print(f"  proxy:         {redact_proxy(CONFIG.get('proxy'))}")
     print(f"  streaming:     {'httpx (relay)' if HAS_HTTPX else 'urllib (buffered)'}")
     print(f"  default_model: {CONFIG.get('default_model')}")
     print(f"  cooldown_sec:  {CONFIG.get('throttle_cooldown_sec')}")
