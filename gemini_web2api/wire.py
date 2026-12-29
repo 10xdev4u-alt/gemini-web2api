@@ -35,19 +35,30 @@ class ThrottledError(UpstreamError):
 
 
 class Completion:
-    __slots__ = ("text", "finish_reason", "served_model", "state")
+    __slots__ = (
+        "text", "finish_reason", "served_model", "state",
+        "conversation_id", "response_id", "choice_id",
+        "continued", "continuation_fallback",
+    )
 
-    def __init__(self, text="", finish_reason="stop", served_model=None, state=None):
+    def __init__(self, text="", finish_reason="stop", served_model=None, state=None,
+                 conversation_id=None, response_id=None, choice_id=None,
+                 continued=False, continuation_fallback=False):
         self.text = text
         self.finish_reason = finish_reason
         self.served_model = served_model
         self.state = state
+        self.conversation_id = conversation_id
+        self.response_id = response_id
+        self.choice_id = choice_id
+        self.continued = continued
+        self.continuation_fallback = continuation_fallback
 
 
 class ParsedResponse:
     __slots__ = (
         "raw_text", "state", "served_model", "conversation_id", "response_id",
-        "quota_limited", "has_candidate",
+        "choice_id", "quota_limited", "has_candidate",
     )
 
     def __init__(self):
@@ -56,6 +67,7 @@ class ParsedResponse:
         self.served_model = None
         self.conversation_id = None
         self.response_id = None
+        self.choice_id = None
         self.quota_limited = False
         self.has_candidate = False
 
@@ -207,6 +219,12 @@ def _apply_inner(result: ParsedResponse, inner: list):
             if isinstance(part, list) and len(part) > 1 and isinstance(part[1], list):
                 candidates.append(part)
     for candidate in candidates:
+        if (
+            result.choice_id is None
+            and isinstance(candidate[0], str)
+            and candidate[0].startswith("rc_")
+        ):
+            result.choice_id = candidate[0]
         if len(candidate) > 1 and isinstance(candidate[1], list):
             text = "".join(seg for seg in candidate[1] if isinstance(seg, str))
             if text:
@@ -305,4 +323,7 @@ def completion_from_parsed(parsed: ParsedResponse) -> Completion:
         finish_reason=parsed.finish_reason,
         served_model=parsed.served_model,
         state=parsed.state,
+        conversation_id=parsed.conversation_id,
+        response_id=parsed.response_id,
+        choice_id=parsed.choice_id,
     )

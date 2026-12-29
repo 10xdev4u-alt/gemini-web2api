@@ -1,4 +1,5 @@
 """HTTP server: OpenAI-compatible API endpoints."""
+import hashlib
 import hmac
 import itertools
 import json
@@ -11,6 +12,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import CONFIG
+from .continuity import (
+    ConversationHandle,
+    ConversationStore,
+    normalize_google_contents,
+    normalize_openai_messages,
+    transcript_key,
+)
 from .gemini import generate, generate_stream, log, sanitize_log
 from .models import PUBLIC_MODELS, resolve_model
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
@@ -23,6 +31,55 @@ from .tools import (
 from .wire import Completion, ThrottledError, UpstreamError
 
 _GOOGLE_MODEL_RE = re.compile(r"^/v1beta/models/([^:]+):(generateContent|streamGenerateContent)$")
+
+_CONVERSATIONS = ConversationStore()
+
+
+def _continuity_enabled() -> bool:
+    if not CONFIG.get("conversation_continuity", False):
+        return False
+    return not CONFIG.get("temporary_chats", False)
+
+
+def _continuity_store() -> ConversationStore:
+    _CONVERSATIONS.configure(
+        max_entries=CONFIG.get("continuity_max_entries", 256),
+        ttl_sec=CONFIG.get("continuity_ttl_sec", 1800),
+    )
+    return _CONVERSATIONS
+
+
+def _handle_from_source(source):
+    if isinstance(source, dict):
+        conversation_id = source.get("conversation_id")
+        response_id = source.get("response_id")
+        choice_id = source.get("choice_id")
+        failed = bool(source.get("continuation_fallback"))
+    else:
+        conversation_id = getattr(source, "conversation_id", None)
+        response_id = getattr(source, "response_id", None)
+        choice_id = getattr(source, "choice_id", None)
+        failed = bool(getattr(source, "continuation_fallback", False))
+    handle = ConversationHandle(conversation_id, response_id, choice_id or "")
+    return (handle if handle.valid else None), failed
+
+
+def _lookup_continuation(scope: str, prefix_items: list, extra: dict):
+    if not _continuity_enabled():
+        return None, None
+    key = transcript_key(scope, prefix_items, extra)
+    return key, _continuity_store().get(key)
+
+
+def _save_continuation(scope: str, transcript_items: list, extra: dict, source, lookup_key):
+    if not _continuity_enabled():
+        return
+    handle, failed = _handle_from_source(source)
+    store = _continuity_store()
+    if failed and lookup_key:
+        store.discard(lookup_key)
+    if handle:
+        store.put(transcript_key(scope, transcript_items, extra), handle)
 
 
 class _BodyTooLarge(Exception):
@@ -195,10 +252,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             raise _BodyTooLarge()
         return self.rfile.read(length) if length else b""
 
-    def _authorized(self) -> bool:
-        keys = CONFIG.get("api_keys") or []
-        if not keys:
-            return True
+    def _presented_api_keys(self) -> list:
         candidates = []
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
@@ -209,11 +263,27 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 candidates.append(value)
         for value in self._query().get("key", []):
             candidates.append(value)
-        for candidate in candidates:
+        return candidates
+
+    def _matched_api_key(self):
+        keys = CONFIG.get("api_keys") or []
+        for candidate in self._presented_api_keys():
             for key in keys:
                 if hmac.compare_digest(str(candidate).encode(), str(key).encode()):
-                    return True
-        return False
+                    return str(key)
+        return None
+
+    def _authorized(self) -> bool:
+        keys = CONFIG.get("api_keys") or []
+        if not keys:
+            return True
+        return self._matched_api_key() is not None
+
+    def _client_scope(self) -> str:
+        key = self._matched_api_key()
+        if key is None:
+            return "open"
+        return "key:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
     def _require_auth(self) -> bool:
         if self._authorized():
@@ -340,7 +410,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         tools = req.get("tools")
         tool_choice = req.get("tool_choice", "auto")
-        prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
+        messages = req.get("messages", [])
+        message_list = messages if isinstance(messages, list) else []
+        prompt, images = messages_to_prompt(message_list, tools, tool_choice)
         if not prompt.strip():
             self.send_json(_error_body("empty prompt"), 400)
             return
@@ -353,12 +425,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self._send_upstream_error(exc)
             return
 
+        scope = self._client_scope()
+        extra = {"tools": tools, "tool_choice": tool_choice}
+        lookup_key, continuation = _lookup_continuation(
+            scope, normalize_openai_messages(message_list[:-1]), extra)
+
         if stream and (not tools or tool_choice == "none"):
-            self._stream_chat(cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields)
+            self._stream_chat(
+                cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields,
+                continuation=continuation,
+                continuity=(scope, message_list, extra, lookup_key),
+            )
             return
 
         try:
-            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+            completion = _completed(generate(
+                prompt, model_id, think_mode, file_refs, extra_fields,
+                continuation=continuation))
         except Exception as exc:
             self._send_upstream_error(exc)
             return
@@ -375,6 +458,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
             msg["tool_calls"] = tool_calls
         finish = "tool_calls" if tool_calls else completion.finish_reason
 
+        transcript = normalize_openai_messages(
+            message_list + [{"role": "assistant", "content": text or ""}])
+        _save_continuation(scope, transcript, extra, completion, lookup_key)
+
         if stream:
             self._start_sse()
             chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
@@ -390,8 +477,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 "usage": _zero_usage(),
             })
 
-    def _stream_chat(self, cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields):
-        events = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+    def _stream_chat(self, cid, model_name, prompt, model_id, think_mode, file_refs, extra_fields,
+                     continuation=None, continuity=None):
+        handle_out = {}
+        events = generate_stream(
+            prompt, model_id, think_mode, file_refs, extra_fields,
+            continuation=continuation, handle_out=handle_out)
         try:
             first_event = next(events, None)
         except Exception as exc:
@@ -411,8 +502,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
             self.wfile.flush()
             finish_reason = "stop"
+            text_parts = []
             for event in events:
                 if event.get("type") == "delta":
+                    text_parts.append(event["text"])
                     chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                              "model": model_name,
                              "choices": [{"index": 0, "delta": {"content": event["text"]}, "finish_reason": None}]}
@@ -420,6 +513,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 elif event.get("type") == "done":
                     finish_reason = event.get("finish_reason") or "stop"
+            if continuity and handle_out:
+                scope, message_list, extra, lookup_key = continuity
+                transcript = normalize_openai_messages(
+                    list(message_list) + [{"role": "assistant", "content": "".join(text_parts)}])
+                _save_continuation(scope, transcript, extra, handle_out, lookup_key)
             end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                    "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
             self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
@@ -498,9 +596,16 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json(_error_body("empty input"), 400)
             return
 
+        scope = self._client_scope()
+        extra = {"tools": req.get("tools"), "tool_choice": tool_choice}
+        lookup_key, continuation = _lookup_continuation(
+            scope, normalize_openai_messages(messages[:-1]), extra)
+
         try:
             file_refs = _upload_images(images)
-            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+            completion = _completed(generate(
+                prompt, model_id, think_mode, file_refs, extra_fields,
+                continuation=continuation))
         except Exception as exc:
             self._send_upstream_error(exc)
             return
@@ -512,6 +617,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if not text and not tool_calls:
             self._send_upstream_error(UpstreamError("Gemini upstream returned an empty response", 502, "empty_response"))
             return
+
+        transcript = normalize_openai_messages(
+            messages + [{"role": "assistant", "content": text or ""}])
+        _save_continuation(scope, transcript, extra, completion, lookup_key)
 
         rid = f"resp_{uuid.uuid4().hex[:16]}"
         mid = f"msg_{uuid.uuid4().hex[:12]}"
@@ -620,8 +729,21 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
 
+        contents = req.get("contents") if isinstance(req.get("contents"), list) else []
+        system_instruction = req.get("systemInstruction")
+        scope = self._client_scope()
+        extra = {"tools": req.get("tools"), "tool_choice": tool_config}
+        lookup_key, continuation = _lookup_continuation(
+            scope,
+            normalize_google_contents(contents[:-1], system_instruction),
+            extra,
+        )
+
         if stream and not has_tools:
-            events = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+            handle_out = {}
+            events = generate_stream(
+                prompt, model_id, think_mode, file_refs, extra_fields,
+                continuation=continuation, handle_out=handle_out)
             try:
                 first_event = next(events, None)
             except Exception as exc:
@@ -632,8 +754,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
             try:
                 self._start_sse()
                 finish_reason = "STOP"
+                text_parts = []
                 for event in events:
                     if event.get("type") == "delta" and event.get("text"):
+                        text_parts.append(event["text"])
                         chunk_obj = {
                             "candidates": [{"content": {"parts": [{"text": event["text"]}], "role": "model"}, "index": 0}],
                             "modelVersion": model_name,
@@ -642,6 +766,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     elif event.get("type") == "done":
                         finish_reason = "MAX_TOKENS" if event.get("finish_reason") == "length" else "STOP"
+                if handle_out:
+                    transcript = normalize_google_contents(
+                        contents + [{"role": "model", "parts": [{"text": "".join(text_parts)}]}],
+                        system_instruction,
+                    )
+                    _save_continuation(scope, transcript, extra, handle_out, lookup_key)
                 final_chunk = {
                     "candidates": [{"finishReason": finish_reason, "index": 0}],
                     "modelVersion": model_name,
@@ -660,12 +790,19 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            completion = _completed(generate(prompt, model_id, think_mode, file_refs, extra_fields))
+            completion = _completed(generate(
+                prompt, model_id, think_mode, file_refs, extra_fields,
+                continuation=continuation))
         except Exception as exc:
             self._send_upstream_error(exc)
             return
 
         text = completion.text
+        transcript = normalize_google_contents(
+            contents + [{"role": "model", "parts": [{"text": text or ""}]}],
+            system_instruction,
+        )
+        _save_continuation(scope, transcript, extra, completion, lookup_key)
         response_parts = []
         function_calls = []
         if has_tools and text:

@@ -17,6 +17,9 @@ DEFAULT_CONFIG = {
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
+    "conversation_continuity": False,  # opt-in, inferred wire shape (unverified live)
+    "continuity_max_entries": 256,
+    "continuity_ttl_sec": 1800,
     "cors_origins": [],
     "max_body_bytes": 10 * 1024 * 1024,
     "max_image_bytes": 5 * 1024 * 1024,
