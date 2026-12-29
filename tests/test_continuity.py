@@ -20,7 +20,7 @@ from gemini_web2api.continuity import (
 )
 from gemini_web2api.gemini import _build_payload
 from gemini_web2api.server import GeminiHandler, ThreadedServer
-from gemini_web2api.wire import UpstreamError, parse_body, completion_from_parsed
+from gemini_web2api.wire import UpstreamError, completion_from_parsed, parse_body
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
