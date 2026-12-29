@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from gemini_web2api import wire
 from gemini_web2api.wire import (
     FINAL_STATE,
     STREAMING_STATE,

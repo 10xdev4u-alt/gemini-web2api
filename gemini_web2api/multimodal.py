@@ -9,8 +9,8 @@ from urllib.parse import urlparse
 
 from .config import CONFIG
 from .gemini import (
-    _NoRedirectHandler,
     _get_ssl_ctx,
+    _NoRedirectHandler,
     load_cookie,
     log,
     make_sapisidhash,

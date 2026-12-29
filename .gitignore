@@ -7,3 +7,7 @@ cookie.json
 .idea
 .DS_Store
 gemini-auth.json
+
+.coverage
+.pytest_cache/
+.ruff_cache/
