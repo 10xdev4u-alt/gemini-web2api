@@ -5,22 +5,22 @@ import json
 import re
 import time
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlsplit
 
+from . import __version__
 from .config import CONFIG
-from .models import PUBLIC_MODELS, resolve_model
 from .gemini import generate, generate_stream, log, sanitize_log
-from .wire import Completion, ThrottledError, UpstreamError
+from .models import PUBLIC_MODELS, resolve_model
+from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from .tools import (
     google_contents_to_prompt,
     messages_to_prompt,
     parse_google_function_calls,
     parse_tool_calls,
 )
-from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
-from . import __version__
+from .wire import Completion, ThrottledError, UpstreamError
 
 _GOOGLE_MODEL_RE = re.compile(r"^/v1beta/models/([^:]+):(generateContent|streamGenerateContent)$")
 

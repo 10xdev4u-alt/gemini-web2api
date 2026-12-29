@@ -16,6 +16,16 @@ legacy single-file server, fixes the parser and the security defects found in
 the upstream audit, and replaces the marketing claims with what the anonymous
 endpoint actually does.
 
+## Documentation
+
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — the Gemini web wire contract as this
+  code implements it: endpoint and query params, double-encoded `f.req`,
+  `inner[]` positions, `rt=c` framing, `wrb.fr` envelopes, finish state,
+  error envelopes and UI-markup stripping, with links to the fixtures.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — modules, request flow
+  (streaming and non-streaming), auth/validation, throttling/cooldown and the
+  packaging entrypoint.
+
 ## What works today
 
 - **Text chat, anonymous.** No cookie or token is required. The proxy speaks the
@@ -126,7 +136,13 @@ python -m gemini_web2api --config config.json
 ```
 
 The server starts at `http://127.0.0.1:8081`. Without `config.json`, defaults
-apply (loopback, no key, open to local clients).
+apply (loopback, no key, open to local clients). To inspect the effective
+configuration and check that the bundled fixtures parse without starting the
+server or making any network call:
+
+```bash
+python -m gemini_web2api --doctor
+```
 
 ```bash
 curl http://127.0.0.1:8081/v1/chat/completions \
@@ -251,15 +267,18 @@ information, not legal advice.
 ## Tests and CI
 
 ```bash
-pip install pytest httpx
-python -m pytest -q
+pip install pytest pytest-cov httpx ruff
+python -m pytest -q --cov=gemini_web2api --cov-report=term-missing
 node cloudflare/parity.test.mjs   # offline Worker parity tests
+ruff check .                      # lint (config in pyproject.toml)
 ```
 
 All tests are offline: they use golden response captures in
 `tests/fixtures/` (from the wire-protocol audit) plus synthetic frames, and no
 request ever reaches `gemini.google.com`. CI runs the suite on every push and
-pull request across supported Python versions (`.github/workflows/tests.yml`).
+pull request across supported Python versions
+(`.github/workflows/tests.yml`), with a coverage floor configured in
+`pyproject.toml`, plus a ruff lint job and the Worker parity job.
 
 ## Attribution
 

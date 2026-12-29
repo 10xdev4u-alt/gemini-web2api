@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from gemini_web2api import gemini, multimodal, server, tools
+from gemini_web2api import gemini, multimodal, tools
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.gemini import reset_cooldown, sanitize_log
 from gemini_web2api.models import PUBLIC_MODELS, resolve_model
