@@ -64,8 +64,9 @@ endpoint actually does.
 - **Thinking depth does not change anything measurable anonymously**, and no
   reasoning trace is exposed (Gemini web keeps it internal; only a UI summary
   appears in the response).
-- **No multi-turn state.** Every request is a fresh Gemini conversation;
-  message history is flattened into one prompt.
+- **Multi-turn state is opt-in and not verified live.** By default every
+  request is still a fresh Gemini conversation with the whole history flattened
+  into one prompt. See "Multi-turn continuity" below.
 - **Image input does not work end-to-end.** The upload succeeds, but Google's
   `StreamGenerate` rejects the file reference on the anonymous path
   (`BardErrorInfo 1003`).
@@ -75,6 +76,50 @@ endpoint actually does.
   for Gemini-native routes) because the upstream does not report usage.
 - **About 45 requests per IP**, then the abuse gate engages for roughly 7
   minutes. The proxy returns 429 while in cooldown.
+
+## Multi-turn continuity (opt-in)
+
+Set `"conversation_continuity": true` to reuse a Gemini conversation handle
+across turns instead of starting a new conversation every time:
+
+- **How it keys.** OpenAI and Gemini-native clients re-send the full message
+  list on every request. The proxy hashes a normalized transcript prefix
+  (system prompt, earlier turns, tool definitions) combined with a fingerprint
+  of the presented API key, and maps that hash to the `[conversation_id,
+  response_id, choice_id]` ids returned in `inner[1]` and the candidate's `rc_`
+  id.
+- **What it sends.** When the prefix matches, the next request carries those
+  ids in `inner[2]` (`[conv_id, resp_id, choice_id, null × 6, ""]`) plus
+  `inner[96] = 0`. The flattened transcript is still included in the prompt as
+  a safety net, so a request still has full context even if the handle is not
+  honoured or the request falls back.
+- **When it starts fresh.** An edited or truncated prefix hashes differently
+  and starts a fresh conversation. The store never guesses by "closest"
+  prefix.
+- **Store limits.** A thread-safe LRU with a TTL: `continuity_max_entries`
+  (default 256) and `continuity_ttl_sec` (default 1800). Eviction is oldest
+  first and expired entries are dropped.
+- **Failure fallback.** If a continuation request is rejected or errors before
+  any text streams, the stale entry is discarded and the same request is
+  retried once as a fresh conversation. A throttle (429) is never retried.
+- **Scoping.** Handles are keyed by an API-key fingerprint, so two clients
+  with different keys never continue each other's threads. With no
+  `api_keys` configured (loopback-only mode) the single shared scope `open` is
+  used.
+- **Incompatible with temporary chats.** When `temporary_chats` is `true`,
+  continuity is disabled regardless of the flag.
+
+**Verification status: inferred, not proven live.** The `inner[2]` slot shape
+comes from reverse-engineered clients, not from a capture in this repository.
+The offline tests prove the store, keying, payload construction, fallback and
+scoping against synthesized envelopes. A single live continuation probe
+against a freshly captured anonymous pair returned `BardErrorInfo 1007`, the
+same error an unrelated fresh prompt returned in the same session, so it
+neither confirms nor rules out the continuation path. That is why the default
+is `false`: with the flag off, request payloads are byte-for-byte unchanged
+from the flattened behaviour. If you enable it and see every continuation
+failing, check for `Continuation failed` in the log and consider turning it
+back off.
 
 ## Security posture and defaults
 
@@ -88,6 +133,9 @@ Defaults are chosen so an accidentally exposed instance fails closed:
 | `max_body_bytes` | 10 MiB | Request bodies over the cap get `413`. |
 | `max_image_bytes` | 5 MiB | Cap for remote `image_url` fetches. |
 | `throttle_cooldown_sec` | 420 | Back-off after an upstream throttle. |
+| `conversation_continuity` | `false` | Opt-in reuse of the Gemini conversation handle. |
+| `continuity_max_entries` | 256 | LRU cap for stored conversation handles. |
+| `continuity_ttl_sec` | 1800 | Stored conversation handles expire after this. |
 | `request_timeout_sec` | 180 | Upstream socket timeout; client sockets also have a 60 s handler timeout. |
 
 The 60 s handler value (`GeminiHandler.timeout`) is a **per-socket-operation
@@ -236,7 +284,8 @@ states, and UI/code-reference markup stripping.
 
 It deliberately does **not** support image input (OpenAI `image_url` parts or
 Google `inlineData`): those requests are refused with HTTP `501`, never
-silently dropped. There is no cookie-file loading, no outbound proxy, no
+silently dropped. It also does not implement the Python-only opt-in
+conversation-continuity store; every Worker request is a fresh conversation. There is no cookie-file loading, no outbound proxy, no
 in-isolate rate limiter (use Cloudflare's rate-limiting binding if you need
 one), and the browser UA is fixed like the Python server. Throttle cooldown is
 per isolate, so it is best-effort across a fleet.
